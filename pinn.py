@@ -83,8 +83,13 @@ class PINN2D(nn.Module):
 
         # Min-max scaling of the network inputs to [-1, 1]. A constant feature
         # (e.g. g_il when training on a single simulation) is mapped to 0.
-        mins = torch.as_tensor(mins, dtype=torch.float32).flatten()[: self.n_in].cpu()
-        maxes = torch.as_tensor(maxes, dtype=torch.float32).flatten()[: self.n_in].cpu()
+        mins = torch.as_tensor(mins, dtype=torch.float32).flatten()[: self.n_in].cpu().clone()
+        maxes = torch.as_tensor(maxes, dtype=torch.float32).flatten()[: self.n_in].cpu().clone()
+        # g_il enters as log(g_il) when MODEL.g_input is "log": the response to g_il is
+        # steepest at small values (conduction block below about 0.02).
+        self.g_log = str(mcfg.get("g_input", "linear")) == "log"
+        if self.g_log:
+            mins[3], maxes[3] = torch.log(mins[3]), torch.log(maxes[3])
         span = maxes - mins
         scale = torch.where(span > 1e-12, 2.0 / span.clamp_min(1e-12), torch.zeros_like(span))
         self.register_buffer("in_center", 0.5 * (maxes + mins))
@@ -132,7 +137,7 @@ class PINN2D(nn.Module):
             self.model = torch.nn.DataParallel(self.model, device_ids=ids)
         print("PINN2D architecture:")
         print(self.model)
-        print(f"Network inputs: {['x', 'y', 't', 'g_il', 'marker'][:self.n_in]}, "
+        print(f"Network inputs: {['x', 'y', 't', 'log g_il' if self.g_log else 'g_il', 'marker'][:self.n_in]}, "
               f"scale={self.in_scale.tolist()}, kappa={self.kapa:.4f}")
         for name, bd in zip(self.border_names, self.border_dists):
             print(f"Border feature: tanh(d/{self.border_length} mm), d = distance to the {name} "
@@ -146,7 +151,10 @@ class PINN2D(nn.Module):
     # ------------------------------------------------------------------
     def _net_inputs(self, X):
         """Select the network input columns, scale them to [-1, 1] and add Fourier features."""
-        z = (X[:, : self.n_in] - self.in_center) * self.in_scale
+        Xin = X[:, : self.n_in]
+        if self.g_log:
+            Xin = torch.cat([Xin[:, :3], torch.log(Xin[:, 3:4]), Xin[:, 4:]], dim=1)
+        z = (Xin - self.in_center) * self.in_scale
         if self.n_ff > 0:
             proj = math.pi * z[:, :3] @ self.ff_B.T
             z = torch.cat([z, torch.cos(proj), torch.sin(proj)], dim=1)

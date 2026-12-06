@@ -312,6 +312,7 @@ class PINNTrainer:
                 X_stim = self.dm.sample_stim_collocation()
                 if X_stim is not None:
                     Xc = torch.cat([Xc, X_stim], dim=0)
+                Xc, Xb = self.dm.with_physics_g(Xc), self.dm.with_physics_g(Xb)
                 pde, ode = m.physics_residuals(Xc, self.fibernet)
                 weights = None
                 if causal:

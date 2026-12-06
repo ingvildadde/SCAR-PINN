@@ -122,6 +122,38 @@ def training_experiment_indices(n_sims: int) -> np.ndarray:
     # return indices[(indices - 3) % 4 != 0]
 
 
+# Held-out interpolation values of the "block" split (g_il in S/m).
+BLOCK_SPLIT_INTERP = (0.035, 0.055, 0.075)
+BLOCK_SPLIT_MIN_TRAIN = 0.02  # conduction block only occurs below this g_il (case_1: 0.010, 0.015)
+
+
+def split_sim_indices(split: str, g_il: np.ndarray) -> np.ndarray:
+    """Training simulations of a named train/test split.
+
+    paper: the paper's 12 simulations (every fourth value held out for interpolation,
+           the largest values for extrapolation).
+    block: every g_il >= 0.02 except 0.035, 0.055, 0.075 (interpolation); the block cases
+           g_il < 0.02 are extrapolation, so the data never shows conduction block.
+    """
+    g_il = np.asarray(g_il, dtype=np.float64)
+    if split == "paper":
+        return training_experiment_indices(len(g_il))
+    if split == "block":
+        held = np.isclose(g_il[:, None], np.asarray(BLOCK_SPLIT_INTERP)[None]).any(1)
+        return np.nonzero((g_il >= BLOCK_SPLIT_MIN_TRAIN - 1e-9) & ~held)[0]
+    raise ValueError(f"Unknown split {split!r}; use 'paper' or 'block'")
+
+
+def sim_roles(train_idx, g_il) -> list[str]:
+    """'train', 'interp' (inside the training g_il range) or 'extrap' for every simulation."""
+    g_il = np.asarray(g_il, dtype=np.float64)
+    g_train = g_il[np.asarray(train_idx)]
+    lo, hi = g_train.min() - 1e-9, g_train.max() + 1e-9
+    train = set(int(i) for i in train_idx)
+    return ["train" if i in train else ("interp" if lo <= g <= hi else "extrap")
+            for i, g in enumerate(g_il)]
+
+
 def time_axis(n_times: int, dt_ms: float, t_norm: float, slice_t: int = 1) -> np.ndarray:
     """Time in model units (ms / t_norm)."""
     full = np.arange(n_times, dtype=np.float32) * float(dt_ms) / float(t_norm)
@@ -129,10 +161,10 @@ def time_axis(n_times: int, dt_ms: float, t_norm: float, slice_t: int = 1) -> np
 
 
 def feature_minmax(x, y, t, g_train, vmark) -> tuple[np.ndarray, np.ndarray]:
-    """Bounds of [x, y, t, g_il, marker], using training conductivities only.
+    """Bounds of [x, y, t, g_il, marker]; g_il over the given values (data and physics).
 
-    The PINN maps these bounds to [-1, 1]. Interpolation values stay within
-    this range; extrapolation values can fall outside it.
+    The PINN maps these bounds to [-1, 1]. Values outside them (extrapolation in g_il
+    beyond every data and physics value) fall outside this range.
     """
     mins = np.array(
         [x.min(), y.min(), t.min(), g_train.min(), vmark.min()], dtype=np.float32
@@ -391,15 +423,37 @@ class ScarPINNDataModule:
         vmark = data.vertex_markers
         g_il_values = data.g_il
 
+        split = sampling.get("split")
         train_sims = sampling.get("train_sim_indices")
-        if train_sims is None:
+        if split:
+            sampled_indices = split_sim_indices(str(split), g_il_values)
+        elif train_sims is None:
             sampled_indices = training_experiment_indices(len(g_il_values))
         else:
             sampled_indices = np.sort(np.atleast_1d(np.asarray(train_sims, dtype=np.int64)))
         self.train_sim_indices = sampled_indices
         g_train = g_il_values[sampled_indices]
-        colloc_sims = str(sampling.get("collocation_sims", "train"))
-        g_collocation = g_il_values if colloc_sims == "all" else g_train
+        roles = sim_roles(sampled_indices, g_il_values)
+        for role in ("train", "interp", "extrap"):
+            gs = [round(float(g), 4) for g, r in zip(g_il_values, roles) if r == role]
+            print(f"g_il {role}: {gs}")
+
+        # g_il of the physics points: the training values, all simulation values, or a
+        # continuous range (log-uniform if log: true). The physics needs no solution data,
+        # so "all" and "range" put physics at g_il the data never shows.
+        colloc_g = sampling.get("collocation_g") or sampling.get("collocation_sims", "train")
+        self.g_range = None
+        if isinstance(colloc_g, dict):
+            lo, hi = (float(v) for v in colloc_g["range"])
+            self.g_range = (lo, hi, bool(colloc_g.get("log", True)))
+            g_collocation = np.array([lo, hi], dtype=np.float32)  # placeholders; replaced per batch
+            print(f"Physics g_il: continuous in [{lo}, {hi}]{' (log-uniform)' if self.g_range[2] else ''}")
+        elif str(colloc_g) == "all":
+            g_collocation = g_il_values
+            print("Physics g_il: all simulation values")
+        else:
+            g_collocation = g_train
+            print("Physics g_il: training values")
 
         # Field axes: experiment, time, vertex (all vertices).
         vm_all, W_all = load_fields(dataset_path, sampled_indices)
@@ -560,7 +614,8 @@ class ScarPINNDataModule:
                   f"within {radius} mm of ({center[0]:.2f}, {center[1]:.2f}) mm, "
                   f"first {stim.get('window_ms', 60.0)} ms")
 
-        mins_numpy, maxes_numpy = feature_minmax(vertices[:, 0], vertices[:, 1], t, g_train, vmark)
+        g_bounds = np.concatenate([g_train, g_collocation])
+        mins_numpy, maxes_numpy = feature_minmax(vertices[:, 0], vertices[:, 1], t, g_bounds, vmark)
         self.mins = torch.tensor(mins_numpy, dtype=torch.float32, device=self.device)
         self.maxes = torch.tensor(maxes_numpy, dtype=torch.float32, device=self.device)
 
@@ -596,6 +651,17 @@ class ScarPINNDataModule:
         t = t0 + (t1 - t0) * torch.rand(n, 1, device=dev)
         g = self.stim_g[torch.randint(len(self.stim_g), (n,), device=dev)].unsqueeze(1)
         return torch.cat([pts[:, :2], t, g, pts[:, 2:3]], dim=1)
+
+    def with_physics_g(self, X):
+        """X with column 3 (g_il) redrawn from the continuous physics range; X if no range is set."""
+        if self.g_range is None or X is None:
+            return X
+        lo, hi, log = self.g_range
+        u = torch.rand(X.shape[0], device=X.device)
+        g = lo * (hi / lo) ** u if log else lo + (hi - lo) * u
+        X = X.clone()
+        X[:, 3] = g
+        return X
 
     def get_minmax_tensors(self) -> Tuple[torch.Tensor, torch.Tensor]:
         assert self.mins is not None and self.maxes is not None, "Call setup_data() first."

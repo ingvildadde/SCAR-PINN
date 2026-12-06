@@ -19,6 +19,8 @@ PYTHON=${PYTHON:-python3}
 # Extra train_pinn.py arguments for both models (e.g. --vm-only) and a suffix for their tags.
 read -r -a EXTRA_ARGS <<< "${EXTRA_ARGS:-}"
 TAG_SUFFIX=${TAG_SUFFIX:-}
+# Extra evaluate_runs.py arguments (e.g. "--sims all" for multi-g_il runs).
+read -r -a EVAL_ARGS <<< "${EVAL_ARGS:-}"
 # Models to train: "dataonly pinn" (default), or only one of them.
 read -r -a MODELS <<< "${MODELS:-dataonly pinn}"
 
@@ -42,7 +44,7 @@ run_one() {  # tag, extra arguments...
             --output-root "$ROOT" "${EXTRA_ARGS[@]}" "$@" > "$ROOT/logs/$tag.log" 2>&1; then
         local run_dir
         run_dir=$(ls -d "$ROOT/$CASE"/run_"${tag}"_* | head -n 1)
-        $PYTHON scripts/evaluate_runs.py "$run_dir" --csv "$CSV"
+        $PYTHON scripts/evaluate_runs.py "$run_dir" --csv "$CSV" "${EVAL_ARGS[@]}"
     else
         echo "$(date '+%F %T') FAILED $tag (see $ROOT/logs/$tag.log)"
     fi

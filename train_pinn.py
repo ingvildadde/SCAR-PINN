@@ -90,6 +90,14 @@ def main(argv=None):
                         help="distances used by --border-features (default: both)")
     parser.add_argument("--border-collocation", nargs=2, type=float, metavar=("FRAC", "BAND_MM"),
                         help="draw FRAC of each collocation batch within BAND_MM of the scar interface")
+    parser.add_argument("--split", choices=("paper", "block"),
+                        help="train on several g_il: the paper split or the block-extrapolation split")
+    parser.add_argument("--g-input", choices=("linear", "log"), help="feed g_il or log(g_il) to the network")
+    parser.add_argument("--collocation-g", choices=("train", "all", "range"),
+                        help="g_il of the physics points: training values, all simulation values, "
+                             "or continuous in --g-range (log-uniform)")
+    parser.add_argument("--g-range", nargs=2, type=float, default=(0.005, 0.12), metavar=("LO", "HI"),
+                        help="range for --collocation-g range (default 0.005 0.12)")
     args = parser.parse_args(argv)
     config = load_config(args.config)
     if args.tag:
@@ -125,6 +133,13 @@ def main(argv=None):
     if args.border_collocation is not None:
         frac, band = args.border_collocation
         config["DATA"]["sampling"]["border_collocation"] = {"frac": frac, "band_mm": band}
+    if args.split is not None:
+        config["DATA"]["sampling"]["split"] = args.split
+    if args.g_input is not None:
+        config["MODEL"]["g_input"] = args.g_input
+    if args.collocation_g is not None:
+        config["DATA"]["sampling"]["collocation_g"] = (
+            {"range": list(args.g_range), "log": True} if args.collocation_g == "range" else args.collocation_g)
     if args.fibernet_checkpoint_template is not None:
         config.setdefault("DATA", {})["fibernet_checkpoint"] = args.fibernet_checkpoint_template
     cases = resolve_cases(config, case=args.case, cases=args.cases)

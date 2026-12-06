@@ -15,6 +15,7 @@ TRAINER:
 MODEL:
   in_features: 8                   # unused; inputs are [x, y, t, g_il] (+ marker if use_marker_input)
   use_marker_input: false          # true: also feed the tissue marker to the network
+  g_input: linear                  # "linear" (g_il) or "log" (log g_il) as the network input
   # Random Fourier features of the scaled (x, y, t) (null: off), e.g. {n: 128, sigma_xy: 5.0, sigma_t: 20.0}
   fourier_features: null
   # Inputs tanh(d/length_mm) of the distance d to the scar/healthy interface and to the mesh holes
@@ -110,7 +111,10 @@ DATA:
 
   sampling:
     train_sim_indices: [0]      # simulations used for training (null: paper split of 12 sims)
-    collocation_sims: "train"   # "train" or "all": simulations whose g_il is used for physics points
+    split: null                 # "paper" or "block": named multi-g_il split (overrides train_sim_indices)
+    # g_il of the physics points: "train", "all" (all simulation values), or a continuous range,
+    # e.g. {range: [0.005, 0.12], log: true}
+    collocation_g: "train"
     ic_frame: auto              # first frame used; auto = first frame showing the stimulus
     data_vertex_stride: 362     # supervised data on every n-th vertex (72344 / 362 = 200 vertices)
     num_test_samples: 1024      # held-out supervised rows (validation)
