@@ -70,6 +70,10 @@ class PINNTrainer:
         self.scheduler_phase2 = _make_step_scheduler(self.optimizer_phase2, o2.get("scheduler"))
         self.clip_grad_norm = float(o2.get("clip_grad_norm", 0.0))
         self.time_curriculum = o2.get("time_curriculum")
+        causal = o2.get("causal") or {}
+        self.causal_eps = float(causal.get("eps", 0.0) or 0.0)
+        self.causal_bins = int(causal.get("n_bins", 24))
+        self.losses_causal = []
 
         log_cfg = config.get("LOGGING", {})
         self.log_every = int(log_cfg.get("log_every", 10))
@@ -127,6 +131,7 @@ class PINNTrainer:
         self.X_eval_full = self.dm.X_eval_full
         self.V_eval_full = self.dm.V_eval_full
         self.t0 = float(self.dm.t_values[0])
+        self.t_end = float(self.dm.t_values[-1])
 
         self.model.to(self.device)
         self.fibernet = self.build_fibernet()
@@ -160,6 +165,8 @@ class PINNTrainer:
         np.save(os.path.join(self.out_dir, "losses_test.npy"), np.asarray(self.losses_test))
         np.save(os.path.join(self.out_dir, "losses_phys.npy"), np.asarray(self.losses_phys))
         np.save(os.path.join(self.out_dir, "losses_full.npy"), np.asarray(self.losses_full))
+        if self.losses_causal:
+            np.save(os.path.join(self.out_dir, "losses_causal.npy"), np.asarray(self.losses_causal))
 
     def save_loss_plots(self):
         self._plot_loss_array(self.losses, DATA_COLUMNS, "losses.png", "Training losses / metrics")
@@ -203,6 +210,22 @@ class PINNTrainer:
         start = float(tc.get("start_frac", 0.1))
         ramp = max(1, int(tc.get("ramp_updates", 10000)))
         return start + (1.0 - start) * min(1.0, step / ramp)
+
+    def _causal_weights(self, t, sq_residual):
+        """Causal weights (Wang, Sankaran & Perdikaris 2022) for points at times t.
+
+        The time domain is split into n_bins; bin i gets weight exp(-eps * sum of the mean
+        squared residuals of the bins before it), so later times only count once earlier
+        times satisfy the physics. Returns per-point weights (N,) and bin weights (n_bins,).
+        """
+        with torch.no_grad():
+            M = self.causal_bins
+            b = ((t - self.t0) / (self.t_end - self.t0) * M).floor().clamp(0, M - 1).long()
+            sums = torch.zeros(M, device=t.device).index_add_(0, b, sq_residual)
+            counts = torch.zeros(M, device=t.device).index_add_(0, b, torch.ones_like(sq_residual))
+            bin_loss = sums / counts.clamp(min=1.0)
+            w_bins = torch.exp(-self.causal_eps * (torch.cumsum(bin_loss, 0) - bin_loss))
+            return w_bins[b], w_bins
 
     def _restrict_time(self, X, frac):
         """Map t in [t0, t_end] onto [t0, t0 + frac (t_end - t0)] (time curriculum)."""
@@ -256,8 +279,11 @@ class PINNTrainer:
         total = self._phase_length(cfg, steps_per_epoch)
         m = self.model
         use_physics = (m.w_pde > 0) or (m.w_ode > 0) or (m.w_bc > 0)
+        causal = use_physics and self.causal_eps > 0
         print(f"Phase 2: {total} updates, physics {'on' if use_physics else 'off (data-only baseline)'}, "
-              f"time curriculum {self.time_curriculum}")
+              f"time curriculum {self.time_curriculum}, "
+              f"causal weighting {f'eps={self.causal_eps}, {self.causal_bins} bins' if causal else 'off'}")
+        w_bins = None
 
         data_iter = itertools.cycle(self.dataloader)
         collocation_iter = itertools.cycle(self.collocation_dataloader)
@@ -283,7 +309,15 @@ class PINNTrainer:
                 bbatch = next(boundary_iter)
                 Xb = self._restrict_time(bbatch["X"].to(self.device, non_blocking=True), frac)
                 normals = bbatch["X_normals"].to(self.device, non_blocking=True)
-                pde_h, ode_h, pde_s, ode_s = m.pde2d_conductivities(Xc, self.fibernet)
+                X_stim = self.dm.sample_stim_collocation()
+                if X_stim is not None:
+                    Xc = torch.cat([Xc, X_stim], dim=0)
+                pde, ode = m.physics_residuals(Xc, self.fibernet)
+                weights = None
+                if causal:
+                    sq = (m.w_pde * pde.pow(2) + m.w_ode * ode.pow(2)).detach()
+                    weights, w_bins = self._causal_weights(Xc[:, 2], sq)
+                pde_h, ode_h, pde_s, ode_s = m.physics_losses(pde, ode, Xc[:, 4], weights)
                 bc = m.bc_loss(Xb, normals, self.fibernet)
             else:
                 pde_h = ode_h = pde_s = ode_s = bc = zero
@@ -304,6 +338,8 @@ class PINNTrainer:
                 self.losses.append([self.iteration] + [t.item() for t in data_terms] + [np.nan] * 4)
                 self.losses_phys.append([self.iteration] + [t.item() for t in
                                         (pde_h, ode_h, pde_s, ode_s, bc, ic_v, ic_w)])
+                if w_bins is not None:
+                    self.losses_causal.append([self.iteration] + w_bins.tolist())
                 self._log_data_metrics(self.losses_test, self.X_test, self.V_test, self.W_test)
             if step % self.eval_every == 0 or step == total - 1:
                 rel_full, rel_val = self.evaluate()
@@ -317,6 +353,7 @@ class PINNTrainer:
                     "ic": f"{(ic_v + ic_w).item():.2e}",
                     "val": f"{rel_val:.3e}",
                     "full": f"{rel_full:.3e}",
+                    **({"w_last": f"{w_bins[-1].item():.2f}"} if w_bins is not None else {}),
                 })
                 self.save_losses()
             self.iteration += 1

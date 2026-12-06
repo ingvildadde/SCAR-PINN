@@ -69,6 +69,8 @@ OPTIM:
     updates: 20000 # Exact number of optimizer updates in phase 2
     # Physics points restricted to t <= t0 + frac*(t_end - t0), frac ramping from start_frac to 1.
     time_curriculum: null # e.g. {start_frac: 0.1, ramp_updates: 10000}
+    # Causal weighting of the physics residuals over time bins (null or eps 0: off).
+    causal: null # e.g. {eps: 5.0, n_bins: 24}
 
   lbfgs:                       # PDE + Data (L-BFGS)
     lr: 0.1
@@ -130,6 +132,8 @@ DATA:
     num_domain: 1500 # Batch size for collocation points
     scar_collocation_frac: 0.5 # fraction of each collocation batch drawn from scar centroids (null: uniform)
     num_boundary: 800 # Batch size for boundary points
+    # Extra physics points per step near the stimulus in the first window_ms (null: off)
+    stim_collocation: null # e.g. {n: 200, radius_mm: 3.0, window_ms: 60}
     num_init: 1000 # Random IC points per step, in addition to all depolarised vertices
 
   loader:

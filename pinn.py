@@ -231,13 +231,20 @@ class PINN2D(nn.Module):
         Jy = D[:, 1, 0:1] * dV_dx + D[:, 1, 1:2] * dV_dy
         return Jx, Jy
 
-    def pde2d_conductivities(self, x_collocation, fibernet):
+    def pde2d_conductivities(self, x_collocation, fibernet, point_weights=None):
         """
         PDE + ODE residual losses of the Aliev-Panfilov model.
         Returns (pde_healthy, ode_healthy, pde_scar, ode_scar).
         """
         pde, ode = self.physics_residuals(x_collocation, fibernet)
-        scar = self._is_scar(x_collocation[:, 4])
+        return self.physics_losses(pde, ode, x_collocation[:, 4], point_weights)
+
+    def physics_losses(self, pde, ode, markers, point_weights=None):
+        """Mean squared residuals split by region; optional per-point weights (N,)."""
+        if point_weights is not None:
+            root = point_weights.sqrt()
+            pde, ode = pde * root, ode * root
+        scar = self._is_scar(markers)
         pde_h, pde_s = self._split_mse(pde, scar)
         ode_h, ode_s = self._split_mse(ode, scar)
         return pde_h, ode_h, pde_s, ode_s

@@ -519,6 +519,25 @@ class ScarPINNDataModule:
         print(f"Initial condition: {len(idx_ic)} points, {len(self.ic_active_idx)} depolarised")
         self.sample_ic()
 
+        # Extra physics points around the stimulus early on, where the wave has to take off.
+        # Centred on the depolarised vertices of the initial frame; t is continuous.
+        stim = sampling.get("stim_collocation") or {}
+        self.num_stim = int(stim.get("n", 0) or 0)
+        if self.num_stim > 0:
+            active = vm_all[0, 0] > ACTIVE_THRESHOLD_MV
+            center = vertices[active].mean(axis=0)
+            radius = float(stim.get("radius_mm", 3.0))
+            sel = np.linalg.norm(data.collocation_points - center, axis=1) <= radius
+            self.stim_points = torch.tensor(
+                np.column_stack([data.collocation_points[sel], data.collocation_markers[sel]]),
+                dtype=torch.float32, device=self.device)
+            window = float(stim.get("window_ms", 60.0)) / self.t_norm
+            self.stim_t_range = (float(t[0]), float(t[0]) + window)
+            self.stim_g = torch.tensor(g_collocation, dtype=torch.float32, device=self.device)
+            print(f"Stimulus collocation: {self.num_stim} points per step from {int(sel.sum())} centroids "
+                  f"within {radius} mm of ({center[0]:.2f}, {center[1]:.2f}) mm, "
+                  f"first {stim.get('window_ms', 60.0)} ms")
+
         mins_numpy, maxes_numpy = feature_minmax(vertices[:, 0], vertices[:, 1], t, g_train, vmark)
         self.mins = torch.tensor(mins_numpy, dtype=torch.float32, device=self.device)
         self.maxes = torch.tensor(maxes_numpy, dtype=torch.float32, device=self.device)
@@ -535,6 +554,17 @@ class ScarPINNDataModule:
         self.V_ic_train = self.V_ic_all[idx]
         self.W_ic_train = self.W_ic_all[idx]
         return self.X_ic_train, self.V_ic_train, self.W_ic_train
+
+    def sample_stim_collocation(self):
+        """Stimulus-region physics batch [x, y, t, g_il, marker], or None when disabled."""
+        if getattr(self, "num_stim", 0) <= 0:
+            return None
+        n, dev = self.num_stim, self.device
+        pts = self.stim_points[torch.randint(len(self.stim_points), (n,), device=dev)]
+        t0, t1 = self.stim_t_range
+        t = t0 + (t1 - t0) * torch.rand(n, 1, device=dev)
+        g = self.stim_g[torch.randint(len(self.stim_g), (n,), device=dev)].unsqueeze(1)
+        return torch.cat([pts[:, :2], t, g, pts[:, 2:3]], dim=1)
 
     def get_minmax_tensors(self) -> Tuple[torch.Tensor, torch.Tensor]:
         assert self.mins is not None and self.maxes is not None, "Call setup_data() first."

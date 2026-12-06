@@ -75,6 +75,10 @@ def main(argv=None):
                         help="data-only baseline: set w_pde, w_ode and w_bc to 0")
     parser.add_argument("--time-curriculum", type=int, metavar="RAMP_UPDATES",
                         help="enable the time curriculum with this ramp length")
+    parser.add_argument("--causal", type=float, metavar="EPS",
+                        help="enable causal weighting of the physics residuals with this eps")
+    parser.add_argument("--stim-collocation", type=int, metavar="N",
+                        help="add N physics points per step within 3 mm of the stimulus in the first 60 ms")
     args = parser.parse_args(argv)
     config = load_config(args.config)
     if args.tag:
@@ -93,6 +97,11 @@ def main(argv=None):
     if args.time_curriculum is not None:
         config["OPTIM"]["phase2"]["time_curriculum"] = {"start_frac": 0.1,
                                                         "ramp_updates": args.time_curriculum}
+    if args.causal is not None:
+        config["OPTIM"]["phase2"]["causal"] = {"eps": args.causal, "n_bins": 24}
+    if args.stim_collocation is not None:
+        config["DATA"]["sampling"]["stim_collocation"] = {"n": args.stim_collocation,
+                                                          "radius_mm": 3.0, "window_ms": 60}
     if args.fibernet_checkpoint_template is not None:
         config.setdefault("DATA", {})["fibernet_checkpoint"] = args.fibernet_checkpoint_template
     cases = resolve_cases(config, case=args.case, cases=args.cases)
