@@ -128,6 +128,7 @@ DATA:
 
     collocation_data: "all"
     num_domain: 1500 # Batch size for collocation points
+    scar_collocation_frac: 0.5 # fraction of each collocation batch drawn from scar centroids (null: uniform)
     num_boundary: 800 # Batch size for boundary points
     num_init: 1000 # Random IC points per step, in addition to all depolarised vertices
 

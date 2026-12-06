@@ -172,6 +172,40 @@ class RandomBatchSampler(Sampler):
                 yield order[start:start + self.batch_size]
 
 
+class RegionBatchSampler(Sampler):
+    """Yield random flat-index batches in which a fixed fraction of points lies in the scar.
+
+    Rows are ordered (experiment, time, point). Points, times and experiments are drawn
+    uniformly with replacement within each region.
+    """
+
+    def __init__(self, scar_points, healthy_points, n_space, n_time, n_exp,
+                 batch_size, scar_frac, num_batches, generator=None):
+        self.scar_points = torch.as_tensor(np.asarray(scar_points, dtype=np.int64))
+        self.healthy_points = torch.as_tensor(np.asarray(healthy_points, dtype=np.int64))
+        self.n_space, self.n_time, self.n_exp = int(n_space), int(n_time), int(n_exp)
+        self.batch_size = int(batch_size)
+        self.n_scar = int(round(scar_frac * self.batch_size))
+        self.num_batches = int(num_batches)
+        self.generator = generator
+
+    def __len__(self):
+        return self.num_batches
+
+    def _draw(self, points, n):
+        g = self.generator
+        x = points[torch.randint(len(points), (n,), generator=g)]
+        t = torch.randint(self.n_time, (n,), generator=g)
+        e = torch.randint(self.n_exp, (n,), generator=g)
+        return (e * self.n_time + t) * self.n_space + x
+
+    def __iter__(self):
+        for _ in range(self.num_batches):
+            idx = torch.cat([self._draw(self.scar_points, self.n_scar),
+                             self._draw(self.healthy_points, self.batch_size - self.n_scar)])
+            yield idx.numpy()
+
+
 class LazyFeatureDataset(Dataset):
     """Build [x_mm, y_mm, t, g_il, marker] batches from flat grid indices.
 
@@ -439,8 +473,20 @@ class ScarPINNDataModule:
         self.collocation_dataset = self.collocation_dataset_class(
             x=x_inner, y=y_inner, t=t, vmark=vmark_inner, g_values=g_collocation, device=self.device,
         )
+        scar_frac = sampling.get("scar_collocation_frac")
+        colloc_sampler = None
+        if scar_frac is not None:
+            scar_pts = np.nonzero(vmark_inner >= 2.5)[0]
+            healthy_pts = np.nonzero(vmark_inner < 2.5)[0]
+            colloc_sampler = RegionBatchSampler(
+                scar_pts, healthy_pts, n_space=len(x_inner), n_time=len(t), n_exp=len(g_collocation),
+                batch_size=self.num_domain, scar_frac=float(scar_frac),
+                num_batches=max(1, -(-len(self.collocation_dataset) // self.num_domain)),
+            )
+            print(f"Collocation batches: {colloc_sampler.n_scar} of {self.num_domain} points in the scar "
+                  f"(scar is {len(scar_pts) / len(x_inner):.1%} of the centroids)")
         self.collocation_dataloader = self._make_loader(
-            self.collocation_dataset, self.num_domain, num_workers)
+            self.collocation_dataset, self.num_domain, num_workers, sampler=colloc_sampler)
         print(f"Collocation data: {len(self.collocation_dataset)} samples, batch size {self.num_domain}")
 
         boundary_batch_size = cfgD["loader"].get("boundary_batch_size", self.num_boundary)
