@@ -29,7 +29,7 @@ from utils import load_config  # noqa: E402
 ACTIVATION_THRESHOLD_MV = -20.0
 FIELDS = ["run", "checkpoint", "tag", "seed", "data_vertex_stride", "n_data_vertices", "physics",
           "scar_collocation_frac", "updates", "rel_l1_vm", "rel_l1_vm_scar", "rel_l1_at",
-          "blocked_fem", "blocked_pinn", "dice_block"]
+          "blocked_fem", "blocked_pinn", "dice_block", "w_data_w", "rel_l1_w"]
 
 
 def activation_times(vm, t_ms):
@@ -39,10 +39,10 @@ def activation_times(vm, t_ms):
     return at
 
 
-def predict_field(model, data, sim, ic_frame, t_norm):
-    """Predicted Vm (mV) on all vertices and frames, (T, V), and the frame times (ms).
+def predict_fields(model, data, sim, ic_frame, t_norm):
+    """Predicted Vm (mV) and W on all vertices and frames, each (T, V), and the frame times (ms).
 
-    Frames before ic_frame precede the stimulus and are set to the resting potential.
+    Frames before ic_frame precede the stimulus: Vm at rest, W = 0.
     """
     t_ms = np.arange(data.n_times) * data.dt_ms
     nV = data.n_vertices
@@ -50,10 +50,19 @@ def predict_field(model, data, sim, ic_frame, t_norm):
                          np.full(nV, data.g_il[sim], np.float32), data.vertex_markers]).astype(np.float32)
     X = torch.from_numpy(X).to(model.device)
     vm = np.full((data.n_times, nV), model.vm_rest, dtype=np.float32)
+    w = np.zeros((data.n_times, nV), dtype=np.float32)
     with torch.no_grad():
         for f in range(ic_frame, data.n_times):
             X[:, 2] = float(t_ms[f] / t_norm)
-            vm[f] = model.predict(X)[:, 0].cpu().numpy()
+            out = model(X)
+            vm[f] = (out[:, 0] * model.vm_norm + model.vm_rest).cpu().numpy()
+            w[f] = out[:, 1].cpu().numpy()
+    return vm, w, t_ms
+
+
+def predict_field(model, data, sim, ic_frame, t_norm):
+    """Predicted Vm (mV), (T, V), and the frame times (ms)."""
+    vm, _, t_ms = predict_fields(model, data, sim, ic_frame, t_norm)
     return vm, t_ms
 
 
@@ -65,7 +74,7 @@ def evaluate_run(run_dir):
         dm.setup_data()
     data = dm.case_data
     sim = int(dm.train_sim_indices[0])
-    vm_fem = load_fields(case_dataset_path(data.case), np.array([sim]))[0][0]
+    vm_fem, w_fem = (field[0] for field in load_fields(case_dataset_path(data.case), np.array([sim])))
     scar = data.vertex_markers >= 2.5
     lw = cfg["MODEL"]["loss_weights"]
     sampling = cfg["DATA"]["sampling"]
@@ -80,7 +89,7 @@ def evaluate_run(run_dir):
             model = PINN2D(cfg, dm.mins, dm.maxes)
         model.load_state_dict(torch.load(path, map_location=model.device, weights_only=True))
         model.eval()
-        pred, t_ms = predict_field(model, data, sim, dm.ic_frame, dm.t_norm)
+        pred, pred_w, t_ms = predict_fields(model, data, sim, dm.ic_frame, dm.t_norm)
 
         at_fem, at_pinn = activation_times(vm_fem, t_ms), activation_times(pred, t_ms)
         both = ~np.isnan(at_fem) & ~np.isnan(at_pinn)
@@ -101,6 +110,8 @@ def evaluate_run(run_dir):
             blocked_fem=int(blk_f.sum()),
             blocked_pinn=int(blk_p.sum()),
             dice_block=2 * (blk_f & blk_p).sum() / max(1, blk_f.sum() + blk_p.sum()),
+            w_data_w=float(lw.get("w_data_w", 1.0)),
+            rel_l1_w=np.abs(pred_w - w_fem).sum() / np.abs(w_fem).sum(),
         ))
     return rows
 
@@ -115,11 +126,16 @@ def main():
         for row in evaluate_run(run):
             print(f"{row['run']:55s} {row['checkpoint']:16s} relL1_Vm={row['rel_l1_vm']:.4f} "
                   f"scar={row['rel_l1_vm_scar']:.4f} AT={row['rel_l1_at']:.4f} "
-                  f"blocked={row['blocked_pinn']}/{row['blocked_fem']} dice={row['dice_block']:.3f}")
+                  f"blocked={row['blocked_pinn']}/{row['blocked_fem']} dice={row['dice_block']:.3f} "
+                  f"W={row['rel_l1_w']:.4f}")
             if args.csv:
                 new = not os.path.exists(args.csv)
+                fields = FIELDS
+                if not new:  # keep the columns of an existing file
+                    with open(args.csv, newline="") as fh:
+                        fields = next(csv.reader(fh))
                 with open(args.csv, "a", newline="") as fh:
-                    writer = csv.DictWriter(fh, fieldnames=FIELDS)
+                    writer = csv.DictWriter(fh, fieldnames=fields, extrasaction="ignore")
                     if new:
                         writer.writeheader()
                     writer.writerow(row)

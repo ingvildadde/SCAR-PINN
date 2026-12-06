@@ -32,6 +32,7 @@ MODEL:
     w_ode: 1.0
     w_bc:  1.0
     w_ic:  1.0
+    w_data_w: 1.0                  # weight of W in the data loss; 0 = Vm-only observations
     w_data: 1.0
 
   physics:

@@ -16,6 +16,9 @@ UPDATES=${UPDATES:-20000}
 ROOT=${ROOT:-experiments/sweep_sparsity}
 CSV=$ROOT/results.csv
 PYTHON=${PYTHON:-python3}
+# Extra train_pinn.py arguments for both models (e.g. --vm-only) and a suffix for their tags.
+read -r -a EXTRA_ARGS <<< "${EXTRA_ARGS:-}"
+TAG_SUFFIX=${TAG_SUFFIX:-}
 
 # Vertex strides: 72344 vertices -> about 25, 50, 100 and 200 supervised vertices.
 read -r -a STRIDES <<< "${STRIDES:-2894 1447 724 362}"
@@ -34,7 +37,7 @@ run_one() {  # tag, extra arguments...
     [ -n "$existing" ] && rm -rf "$ROOT/$CASE"/run_"${tag}"_*   # remove an unfinished attempt
     echo "$(date '+%F %T') start $tag"
     if $PYTHON train_pinn.py --case "$CASE" --tag "$tag" --updates "$UPDATES" \
-            --output-root "$ROOT" "$@" > "$ROOT/logs/$tag.log" 2>&1; then
+            --output-root "$ROOT" "${EXTRA_ARGS[@]}" "$@" > "$ROOT/logs/$tag.log" 2>&1; then
         local run_dir
         run_dir=$(ls -d "$ROOT/$CASE"/run_"${tag}"_* | head -n 1)
         $PYTHON scripts/evaluate_runs.py "$run_dir" --csv "$CSV"
@@ -45,8 +48,8 @@ run_one() {  # tag, extra arguments...
 
 for seed in "${SEEDS[@]}"; do
     for stride in "${STRIDES[@]}"; do
-        run_one "stride${stride}_seed${seed}_dataonly" --seed "$seed" --data-stride "$stride" --no-physics
-        run_one "stride${stride}_seed${seed}_pinn" --seed "$seed" --data-stride "$stride"
+        run_one "stride${stride}_seed${seed}${TAG_SUFFIX}_dataonly" --seed "$seed" --data-stride "$stride" --no-physics
+        run_one "stride${stride}_seed${seed}${TAG_SUFFIX}_pinn" --seed "$seed" --data-stride "$stride"
     done
 done
 echo "$(date '+%F %T') sweep finished; results in $CSV"

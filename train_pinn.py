@@ -73,6 +73,8 @@ def main(argv=None):
     parser.add_argument("--updates", type=int, help="override OPTIM.phase2.updates")
     parser.add_argument("--no-physics", action="store_true",
                         help="data-only baseline: set w_pde, w_ode and w_bc to 0")
+    parser.add_argument("--vm-only", action="store_true",
+                        help="observe only Vm: drop W from the data loss (W stays in the initial condition)")
     parser.add_argument("--time-curriculum", type=int, metavar="RAMP_UPDATES",
                         help="enable the time curriculum with this ramp length")
     parser.add_argument("--causal", type=float, metavar="EPS",
@@ -96,6 +98,8 @@ def main(argv=None):
     if args.no_physics:
         for key in ("w_pde", "w_ode", "w_bc"):
             config["MODEL"]["loss_weights"][key] = 0.0
+    if args.vm_only:
+        config["MODEL"]["loss_weights"]["w_data_w"] = 0.0
     if args.time_curriculum is not None:
         config["OPTIM"]["phase2"]["time_curriculum"] = {"start_frac": 0.1,
                                                         "ramp_updates": args.time_curriculum}

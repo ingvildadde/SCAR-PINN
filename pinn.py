@@ -65,6 +65,8 @@ class PINN2D(nn.Module):
         self.w_bc = float(lw.get("w_bc", 0.01))
         self.w_ic = float(lw.get("w_ic", 1.0))
         self.w_data = float(lw.get("w_data", 1.0))
+        # Weight of the W terms in the data loss; 0 = only Vm is observed (W is never measured).
+        self.w_data_w = float(lw.get("w_data_w", 1.0))
 
         # Healthy conductivities (S/m)
         self.h_gil = 2.8
@@ -179,7 +181,7 @@ class PINN2D(nn.Module):
     def data_loss_total(self, terms):
         """Weighted data loss from data_loss() terms (v_h, w_h, v_s, w_s)."""
         v_h, w_h, v_s, w_s = terms
-        return self.w_data * (v_h + v_s + w_h + w_s)
+        return self.w_data * (v_h + v_s + self.w_data_w * (w_h + w_s))
 
     def eval_mae(self, x_data, v_true, w_true):
         """MAE for (V [mV], W)."""
