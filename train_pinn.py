@@ -79,6 +79,8 @@ def main(argv=None):
                         help="enable causal weighting of the physics residuals with this eps")
     parser.add_argument("--stim-collocation", type=int, metavar="N",
                         help="add N physics points per step within 3 mm of the stimulus in the first 60 ms")
+    parser.add_argument("--fourier", nargs=3, type=float, metavar=("N", "SIGMA_XY", "SIGMA_T"),
+                        help="random Fourier features of (x, y, t)")
     args = parser.parse_args(argv)
     config = load_config(args.config)
     if args.tag:
@@ -97,6 +99,9 @@ def main(argv=None):
     if args.time_curriculum is not None:
         config["OPTIM"]["phase2"]["time_curriculum"] = {"start_frac": 0.1,
                                                         "ramp_updates": args.time_curriculum}
+    if args.fourier is not None:
+        n, sxy, st = args.fourier
+        config["MODEL"]["fourier_features"] = {"n": int(n), "sigma_xy": sxy, "sigma_t": st}
     if args.causal is not None:
         config["OPTIM"]["phase2"]["causal"] = {"eps": args.causal, "n_bins": 24}
     if args.stim_collocation is not None:

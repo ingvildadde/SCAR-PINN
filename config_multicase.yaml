@@ -15,6 +15,8 @@ TRAINER:
 MODEL:
   in_features: 8                   # unused; inputs are [x, y, t, g_il] (+ marker if use_marker_input)
   use_marker_input: false          # true: also feed the tissue marker to the network
+  # Random Fourier features of the scaled (x, y, t) (null: off), e.g. {n: 128, sigma_xy: 5.0, sigma_t: 20.0}
+  fourier_features: null
   out_features: 2                  # (v,w) 
   n_layers: 9
   n_neurons: 256

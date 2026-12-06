@@ -1,3 +1,4 @@
+import math
 import torch
 import torch.nn as nn
 import numpy as np
@@ -85,7 +86,17 @@ class PINN2D(nn.Module):
         self.register_buffer("in_center", 0.5 * (maxes + mins))
         self.register_buffer("in_scale", scale)
 
-        n_first = self.n_in
+        # Optional random Fourier features of the scaled (x, y, t): [cos(pi B z), sin(pi B z)]
+        # with B ~ N(0, sigma^2), separate sigma for space and time (Tancik et al. 2020).
+        # Lets the network represent the sharp activation front. B is fixed and saved.
+        ff = mcfg.get("fourier_features") or {}
+        self.n_ff = int(ff.get("n", 0) or 0)
+        if self.n_ff > 0:
+            B = torch.randn(self.n_ff, 3)
+            B[:, :2] *= float(ff.get("sigma_xy", 5.0))
+            B[:, 2] *= float(ff.get("sigma_t", 20.0))
+            self.register_buffer("ff_B", B)
+        n_first = self.n_in + 2 * self.n_ff
 
         layers = [nn.Linear(n_first, self.n_neurons, dtype=torch.float32)]
         for l in range(self.n_layers):
@@ -105,13 +116,19 @@ class PINN2D(nn.Module):
         print(self.model)
         print(f"Network inputs: {['x', 'y', 't', 'g_il', 'marker'][:self.n_in]}, "
               f"scale={self.in_scale.tolist()}, kappa={self.kapa:.4f}")
+        if self.n_ff > 0:
+            print(f"Fourier features: {self.n_ff} frequencies, sigma_xy={ff.get('sigma_xy', 5.0)}, "
+                  f"sigma_t={ff.get('sigma_t', 20.0)}")
 
     # ------------------------------------------------------------------
     # Network evaluation
     # ------------------------------------------------------------------
     def _net_inputs(self, X):
-        """Select the network input columns and scale them to [-1, 1]."""
+        """Select the network input columns, scale them to [-1, 1] and add Fourier features."""
         z = (X[:, : self.n_in] - self.in_center) * self.in_scale
+        if self.n_ff > 0:
+            proj = math.pi * z[:, :3] @ self.ff_B.T
+            z = torch.cat([z, torch.cos(proj), torch.sin(proj)], dim=1)
         return z
 
     def forward(self, X):
