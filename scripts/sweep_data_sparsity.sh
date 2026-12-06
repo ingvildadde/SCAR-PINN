@@ -19,6 +19,8 @@ PYTHON=${PYTHON:-python3}
 # Extra train_pinn.py arguments for both models (e.g. --vm-only) and a suffix for their tags.
 read -r -a EXTRA_ARGS <<< "${EXTRA_ARGS:-}"
 TAG_SUFFIX=${TAG_SUFFIX:-}
+# Models to train: "dataonly pinn" (default), or only one of them.
+read -r -a MODELS <<< "${MODELS:-dataonly pinn}"
 
 # Vertex strides: 72344 vertices -> about 25, 50, 100 and 200 supervised vertices.
 read -r -a STRIDES <<< "${STRIDES:-2894 1447 724 362}"
@@ -48,8 +50,13 @@ run_one() {  # tag, extra arguments...
 
 for seed in "${SEEDS[@]}"; do
     for stride in "${STRIDES[@]}"; do
-        run_one "stride${stride}_seed${seed}${TAG_SUFFIX}_dataonly" --seed "$seed" --data-stride "$stride" --no-physics
-        run_one "stride${stride}_seed${seed}${TAG_SUFFIX}_pinn" --seed "$seed" --data-stride "$stride"
+        for model in "${MODELS[@]}"; do
+            if [ "$model" = dataonly ]; then
+                run_one "stride${stride}_seed${seed}${TAG_SUFFIX}_dataonly" --seed "$seed" --data-stride "$stride" --no-physics
+            else
+                run_one "stride${stride}_seed${seed}${TAG_SUFFIX}_pinn" --seed "$seed" --data-stride "$stride"
+            fi
+        done
     done
 done
 echo "$(date '+%F %T') sweep finished; results in $CSV"

@@ -83,6 +83,13 @@ def main(argv=None):
                         help="add N physics points per step within 3 mm of the stimulus in the first 60 ms")
     parser.add_argument("--fourier", nargs=3, type=float, metavar=("N", "SIGMA_XY", "SIGMA_T"),
                         help="random Fourier features of (x, y, t)")
+    parser.add_argument("--border-features", type=float, metavar="LENGTH_MM",
+                        help="add tanh(d/LENGTH_MM) inputs, d = distance to the scar interface and/or the holes")
+    parser.add_argument("--border-to", nargs="+", choices=("interface", "holes"),
+                        default=("interface", "holes"),
+                        help="distances used by --border-features (default: both)")
+    parser.add_argument("--border-collocation", nargs=2, type=float, metavar=("FRAC", "BAND_MM"),
+                        help="draw FRAC of each collocation batch within BAND_MM of the scar interface")
     args = parser.parse_args(argv)
     config = load_config(args.config)
     if args.tag:
@@ -111,6 +118,13 @@ def main(argv=None):
     if args.stim_collocation is not None:
         config["DATA"]["sampling"]["stim_collocation"] = {"n": args.stim_collocation,
                                                           "radius_mm": 3.0, "window_ms": 60}
+    if args.border_features is not None:
+        config["MODEL"]["border_features"] = {"length_mm": args.border_features,
+                                              "interface": "interface" in args.border_to,
+                                              "holes": "holes" in args.border_to}
+    if args.border_collocation is not None:
+        frac, band = args.border_collocation
+        config["DATA"]["sampling"]["border_collocation"] = {"frac": frac, "band_mm": band}
     if args.fibernet_checkpoint_template is not None:
         config.setdefault("DATA", {})["fibernet_checkpoint"] = args.fibernet_checkpoint_template
     cases = resolve_cases(config, case=args.case, cases=args.cases)

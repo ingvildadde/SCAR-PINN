@@ -175,17 +175,25 @@ class RandomBatchSampler(Sampler):
 class RegionBatchSampler(Sampler):
     """Yield random flat-index batches in which a fixed fraction of points lies in the scar.
 
+    With band_points, a fraction band_frac of each batch is drawn from them first
+    (points near the scar border) and scar_frac applies to the rest.
+
     Rows are ordered (experiment, time, point). Points, times and experiments are drawn
     uniformly with replacement within each region.
     """
 
     def __init__(self, scar_points, healthy_points, n_space, n_time, n_exp,
-                 batch_size, scar_frac, num_batches, generator=None):
+                 batch_size, scar_frac, num_batches, generator=None,
+                 band_points=None, band_frac=0.0):
         self.scar_points = torch.as_tensor(np.asarray(scar_points, dtype=np.int64))
         self.healthy_points = torch.as_tensor(np.asarray(healthy_points, dtype=np.int64))
         self.n_space, self.n_time, self.n_exp = int(n_space), int(n_time), int(n_exp)
         self.batch_size = int(batch_size)
-        self.n_scar = int(round(scar_frac * self.batch_size))
+        # Optional extra group: points near the scar border, a fixed fraction of each batch.
+        self.band_points = (torch.as_tensor(np.asarray(band_points, dtype=np.int64))
+                            if band_points is not None and len(band_points) else None)
+        self.n_band = int(round(band_frac * self.batch_size)) if self.band_points is not None else 0
+        self.n_scar = int(round(scar_frac * (self.batch_size - self.n_band)))
         self.num_batches = int(num_batches)
         self.generator = generator
 
@@ -201,8 +209,11 @@ class RegionBatchSampler(Sampler):
 
     def __iter__(self):
         for _ in range(self.num_batches):
-            idx = torch.cat([self._draw(self.scar_points, self.n_scar),
-                             self._draw(self.healthy_points, self.batch_size - self.n_scar)])
+            parts = [self._draw(self.scar_points, self.n_scar),
+                     self._draw(self.healthy_points, self.batch_size - self.n_band - self.n_scar)]
+            if self.n_band:
+                parts.append(self._draw(self.band_points, self.n_band))
+            idx = torch.cat(parts)
             yield idx.numpy()
 
 
@@ -475,16 +486,27 @@ class ScarPINNDataModule:
         )
         scar_frac = sampling.get("scar_collocation_frac")
         colloc_sampler = None
+        border = sampling.get("border_collocation") or {}
+        if border and scar_frac is None:
+            scar_frac = float(np.mean(vmark_inner >= 2.5))  # band only: keep the rest uniform
         if scar_frac is not None:
             scar_pts = np.nonzero(vmark_inner >= 2.5)[0]
             healthy_pts = np.nonzero(vmark_inner < 2.5)[0]
+            band_pts, band_frac = None, 0.0
+            if border:
+                band_pts, band_frac = self._border_band(data, float(border.get("band_mm", 0.5))), \
+                    float(border.get("frac", 0.25))
             colloc_sampler = RegionBatchSampler(
                 scar_pts, healthy_pts, n_space=len(x_inner), n_time=len(t), n_exp=len(g_collocation),
                 batch_size=self.num_domain, scar_frac=float(scar_frac),
                 num_batches=max(1, -(-len(self.collocation_dataset) // self.num_domain)),
+                band_points=band_pts, band_frac=band_frac,
             )
             print(f"Collocation batches: {colloc_sampler.n_scar} of {self.num_domain} points in the scar "
                   f"(scar is {len(scar_pts) / len(x_inner):.1%} of the centroids)")
+            if colloc_sampler.n_band:
+                print(f"Border collocation: {colloc_sampler.n_band} points per batch from {len(band_pts)} "
+                      f"centroids within {border.get('band_mm', 0.5)} mm of the scar/healthy interface")
         self.collocation_dataloader = self._make_loader(
             self.collocation_dataset, self.num_domain, num_workers, sampler=colloc_sampler)
         print(f"Collocation data: {len(self.collocation_dataset)} samples, batch size {self.num_domain}")
@@ -541,6 +563,15 @@ class ScarPINNDataModule:
         mins_numpy, maxes_numpy = feature_minmax(vertices[:, 0], vertices[:, 1], t, g_train, vmark)
         self.mins = torch.tensor(mins_numpy, dtype=torch.float32, device=self.device)
         self.maxes = torch.tensor(maxes_numpy, dtype=torch.float32, device=self.device)
+
+    def _border_band(self, data, band_mm):
+        """Indices of the centroids within band_mm of the scar/healthy interface (either side)."""
+        from scar_border import BorderDistance, load_scar_geometry_segments
+        bd = BorderDistance(load_scar_geometry_segments(data.path)["interface"]).to(self.device)
+        xy = torch.tensor(data.collocation_points, dtype=torch.float32, device=self.device)
+        with torch.no_grad():
+            d = bd(xy).cpu().numpy()
+        return np.nonzero(d <= band_mm)[0]
 
     def sample_ic(self):
         """IC batch: every depolarised vertex plus num_init random points of the first frame."""

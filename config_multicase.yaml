@@ -17,6 +17,9 @@ MODEL:
   use_marker_input: false          # true: also feed the tissue marker to the network
   # Random Fourier features of the scaled (x, y, t) (null: off), e.g. {n: 128, sigma_xy: 5.0, sigma_t: 20.0}
   fourier_features: null
+  # Inputs tanh(d/length_mm) of the distance d to the scar/healthy interface and to the mesh holes
+  # (null: off), e.g. {length_mm: 0.3, interface: true, holes: true}
+  border_features: null
   out_features: 2                  # (v,w) 
   n_layers: 9
   n_neurons: 256
@@ -137,6 +140,8 @@ DATA:
     num_boundary: 800 # Batch size for boundary points
     # Extra physics points per step near the stimulus in the first window_ms (null: off)
     stim_collocation: null # e.g. {n: 200, radius_mm: 3.0, window_ms: 60}
+    # Fraction of each collocation batch drawn within band_mm of the scar/healthy interface (null: off)
+    border_collocation: null # e.g. {frac: 0.25, band_mm: 0.5}
     num_init: 1000 # Random IC points per step, in addition to all depolarised vertices
 
   loader:

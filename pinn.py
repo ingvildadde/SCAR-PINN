@@ -3,6 +3,8 @@ import torch
 import torch.nn as nn
 import numpy as np
 
+from scar_border import BorderDistance, load_scar_geometry_segments
+
 
 class WaveAct(nn.Module):
     def __init__(self, omega_0, device):
@@ -98,7 +100,21 @@ class PINN2D(nn.Module):
             B[:, :2] *= float(ff.get("sigma_xy", 5.0))
             B[:, 2] *= float(ff.get("sigma_t", 20.0))
             self.register_buffer("ff_B", B)
-        n_first = self.n_in + 2 * self.n_ff
+        # Optional geometry features tanh(d / length) of the distance d to the scar/healthy
+        # interface and/or to the holes in the mesh (see scar_border.py). Rebuilt from the
+        # case mesh, so a saved model only stores the setting.
+        bf = mcfg.get("border_features") or {}
+        self.border_length = float(bf.get("length_mm", 0.3))
+        self.border_dists = nn.ModuleList()
+        self.border_names = []
+        if bf:
+            from case_data import case_dataset_path
+            segments = load_scar_geometry_segments(case_dataset_path(config["DATA"]["case"]))
+            for name in ("interface", "holes"):
+                if bf.get(name, True):
+                    self.border_dists.append(BorderDistance(segments[name]))
+                    self.border_names.append(name)
+        n_first = self.n_in + 2 * self.n_ff + len(self.border_dists)
 
         layers = [nn.Linear(n_first, self.n_neurons, dtype=torch.float32)]
         for l in range(self.n_layers):
@@ -118,6 +134,9 @@ class PINN2D(nn.Module):
         print(self.model)
         print(f"Network inputs: {['x', 'y', 't', 'g_il', 'marker'][:self.n_in]}, "
               f"scale={self.in_scale.tolist()}, kappa={self.kapa:.4f}")
+        for name, bd in zip(self.border_names, self.border_dists):
+            print(f"Border feature: tanh(d/{self.border_length} mm), d = distance to the {name} "
+                  f"({bd.n_segments} segments)")
         if self.n_ff > 0:
             print(f"Fourier features: {self.n_ff} frequencies, sigma_xy={ff.get('sigma_xy', 5.0)}, "
                   f"sigma_t={ff.get('sigma_t', 20.0)}")
@@ -131,6 +150,10 @@ class PINN2D(nn.Module):
         if self.n_ff > 0:
             proj = math.pi * z[:, :3] @ self.ff_B.T
             z = torch.cat([z, torch.cos(proj), torch.sin(proj)], dim=1)
+        if len(self.border_dists):
+            xy = X[:, :2]  # raw mm; differentiable, so physics derivatives include d(x, y)
+            feats = [torch.tanh(bd(xy) / self.border_length)[:, None] for bd in self.border_dists]
+            z = torch.cat([z] + feats, dim=1)
         return z
 
     def forward(self, X):
