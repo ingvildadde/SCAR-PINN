@@ -111,6 +111,7 @@ def build_boundary_batch(
 
 
 N_TRAIN_EXPERIMENTS = 12
+ACTIVE_THRESHOLD_MV = -60.0  # a vertex is depolarised above this voltage
 
 
 def training_experiment_indices(n_sims: int) -> np.ndarray:
@@ -130,7 +131,7 @@ def time_axis(n_times: int, dt_ms: float, t_norm: float, slice_t: int = 1) -> np
 def feature_minmax(x, y, t, g_train, vmark) -> tuple[np.ndarray, np.ndarray]:
     """Bounds of [x, y, t, g_il, marker], using training conductivities only.
 
-    The PINN maps these bounds to [-2, 2]. Interpolation values stay within
+    The PINN maps these bounds to [-1, 1]. Interpolation values stay within
     this range; extrapolation values can fall outside it.
     """
     mins = np.array(
@@ -290,11 +291,10 @@ class ScarPINNDataModule:
     case_data: Optional[CaseData] = None
 
     def _make_loader(
-        self, dataset, batch_size: int, num_workers: int, replacement: bool = False
+        self, dataset, batch_size: int, num_workers: int, replacement: bool = False, sampler=None
     ) -> DataLoader:
-        sampler = RandomBatchSampler(
-            len(dataset), batch_size, replacement=replacement
-        )
+        if sampler is None:
+            sampler = RandomBatchSampler(len(dataset), batch_size, replacement=replacement)
         kwargs = dict(
             sampler=sampler,
             batch_size=None,          # sampler already yields batches
@@ -314,21 +314,20 @@ class ScarPINNDataModule:
         self.t_norm = float(self.config["MODEL"].get("physics", {}).get("t_norm", 12.9))
 
         cfgD = self.config["DATA"]
-        slice_t = cfgD["sampling"]["slice_t"]
-        self.num_domain = cfgD["sampling"]["num_domain"]
-        self.num_boundary = cfgD["sampling"]["num_boundary"]
-        self.num_init = cfgD["sampling"]["num_init"]
-        ic_space_slice = cfgD["sampling"]["ic_space_slice"]
-        ic_time_steps = cfgD["sampling"]["ic_time_steps"]
-        nx_test_slice = cfgD["sampling"]["nx_test_slice"]
+        sampling = cfgD["sampling"]
+        slice_t = int(sampling.get("slice_t", 1))
+        self.num_domain = sampling["num_domain"]
+        self.num_boundary = sampling["num_boundary"]
+        self.num_init = sampling["num_init"]
+        num_full_eval = int(sampling.get("num_full_eval", 50000))
+        # Stride over mesh vertices for the supervised data (1 = all vertices).
+        vertex_stride = int(sampling.get("data_vertex_stride", sampling.get("nx_test_slice", 1)) or 1)
 
         batch_size = cfgD["loader"]["batch_size"]
         self.batch_size_lbfgs = cfgD["loader"]["batch_size_lbfgs"]
         num_workers = int(cfgD["loader"].get("num_workers", 4))
 
-        umtomm = cfgD["constants"]["um_to_mm"]
-
-        np.random.seed(42)
+        np.random.seed(int(self.config.get("PROJECT", {}).get("seed", 42)))
 
         self.case = resolve_case(self.config, self.case)
         dataset_path = case_dataset_path(self.case)
@@ -336,37 +335,61 @@ class ScarPINNDataModule:
         self.case_data = data
         print(f"Dataset: {dataset_path}")
         print(f"Geometry: {data.summary()}")
+        print(
+            "Markers (value: count): "
+            f"vertices {dict(zip(*np.unique(data.vertex_markers, return_counts=True)))}, "
+            f"collocation {dict(zip(*np.unique(data.collocation_markers, return_counts=True)))}, "
+            f"boundary {dict(zip(*np.unique(data.boundary_markers, return_counts=True)))}"
+        )
 
         vertices = data.vertices          # (V, 2), already in mm
         vmark = data.vertex_markers
-
         g_il_values = data.g_il
-        # sampled_indices = training_experiment_indices(len(g_il_values))
-        sampled_indices = [0] # Use only the first experiment for training
 
+        train_sims = sampling.get("train_sim_indices")
+        if train_sims is None:
+            sampled_indices = training_experiment_indices(len(g_il_values))
+        else:
+            sampled_indices = np.sort(np.atleast_1d(np.asarray(train_sims, dtype=np.int64)))
+        self.train_sim_indices = sampled_indices
         g_train = g_il_values[sampled_indices]
-        # g_collocation = g_il_values
+        colloc_sims = str(sampling.get("collocation_sims", "train"))
+        g_collocation = g_il_values if colloc_sims == "all" else g_train
 
-        # Field axes: experiment, time, vertex.
-        vm_train, W_train = load_fields(dataset_path, sampled_indices, slice_t=slice_t)
+        # Field axes: experiment, time, vertex (all vertices).
+        vm_all, W_all = load_fields(dataset_path, sampled_indices)
+
+        # First frame: the first one where the stimulus has depolarised tissue.
+        # The PDE has no stimulus current, so the wave must start from the initial condition.
+        n_active = (vm_all[0] > ACTIVE_THRESHOLD_MV).sum(axis=1)
+        print("Vertices above "
+              f"{ACTIVE_THRESHOLD_MV:.0f} mV in frames 0-5: {n_active[:6].tolist()}")
+        ic_frame = sampling.get("ic_frame", "auto")
+        if ic_frame in (None, "auto"):
+            active_frames = np.nonzero(n_active > 0)[0]
+            ic_frame = int(active_frames[0]) if active_frames.size else 0
+        ic_frame = int(ic_frame)
+        self.ic_frame = ic_frame
+        frames = np.arange(ic_frame, data.n_times, slice_t)
+        t = (frames * data.dt_ms / self.t_norm).astype(np.float32)
+        self.t_values = t
+        print(f"Initial condition at frame {ic_frame} (t = {ic_frame * data.dt_ms:.0f} ms); "
+              f"{len(frames)} frames used")
+
+        vm_all = vm_all[:, frames, :]
+        W_all = W_all[:, frames, :]
+
+        # Supervised data on a subset of vertices.
+        vidx = np.arange(0, vertices.shape[0], vertex_stride)
+        x = vertices[vidx, 0]
+        y = vertices[vidx, 1]
+        vmark_data = vmark[vidx]
+        vm_train = np.ascontiguousarray(vm_all[:, :, vidx])
+        W_train = np.ascontiguousarray(W_all[:, :, vidx])
         print(
-            f"Fields: vm {vm_train.shape} "
-            f"({vm_train.nbytes / 2**30:.2f} GiB x2), "
+            f"Fields: vm {vm_all.shape}, supervised vertices {len(vidx)} (stride {vertex_stride}), "
             f"experiments {np.round(g_train, 4).tolist()}"
         )
-
-        vm_train = vm_train[:, :, ::nx_test_slice]
-        W_train = W_train[:, :, ::nx_test_slice]
-
-        t = time_axis(data.n_times, data.dt_ms, self.t_norm, slice_t)
-
-        x = vertices[::nx_test_slice, 0]
-        y = vertices[::nx_test_slice, 1]
-
-        x_ic = x[::ic_space_slice]
-        y_ic = y[::ic_space_slice]
-        vmark_ic = vmark[::ic_space_slice]
-        t_ic = t[:ic_time_steps]
 
         # Collocation points and tags come from triangle centroids.
         x_inner = data.collocation_points[:, 0]
@@ -379,136 +402,93 @@ class ScarPINNDataModule:
         x_boundary = data.boundary_points[:, 0]
         y_boundary = data.boundary_points[:, 1]
 
-        # Hold out these rows from the training dataset.
+        # Hold out validation rows from the supervised data.
         total_dense = vm_train.shape[0] * vm_train.shape[1] * vm_train.shape[2]
-        num_test_samples = min(int(cfgD["sampling"].get("num_test_samples", 1024)), total_dense - 1)
+        # At most 10 % of the supervised rows are held out, so sparse-data runs keep their data.
+        num_test_samples = min(int(sampling.get("num_test_samples", 1024)), max(1, total_dense // 10))
         if total_dense < 2 or num_test_samples < 1:
             raise ValueError("Need at least one training row and one held-out row")
-
-        idx_test = np.sort(
-            np.random.choice(total_dense, num_test_samples, replace=False).astype(np.int64)
+        idx_test = np.sort(np.random.choice(total_dense, num_test_samples, replace=False).astype(np.int64))
+        X_np, V_np, W_np = build_dense_batch(
+            idx_test, x=x, y=y, t=t, g_values=g_train, vmark=vmark_data, vm=vm_train, W=W_train
         )
+        self.X_test = torch.tensor(X_np, dtype=torch.float32, device=self.device)
+        self.V_test = torch.tensor(V_np, dtype=torch.float32, device=self.device)
+        self.W_test = torch.tensor(W_np, dtype=torch.float32, device=self.device)
 
-        features_test_numpy, V_test_numpy, W_test_numpy = build_dense_batch(
-            idx_test,
-            x=x,
-            y=y,
-            t=t,
-            g_values=g_train,
-            vmark=vmark,
-            vm=vm_train,
-            W=W_train,
+        # Full-field evaluation set (all vertices); used for logging only, never for training.
+        total_full = vm_all.shape[0] * vm_all.shape[1] * vm_all.shape[2]
+        idx_full = np.random.choice(total_full, min(num_full_eval, total_full), replace=False)
+        X_np, V_np, _ = build_dense_batch(
+            idx_full, x=vertices[:, 0], y=vertices[:, 1], t=t, g_values=g_train,
+            vmark=vmark, vm=vm_all, W=W_all,
         )
-
-        self.X_test = torch.tensor(features_test_numpy, dtype=torch.float32, device=self.device)
-        self.V_test = torch.tensor(V_test_numpy, dtype=torch.float32, device=self.device)
-        self.W_test = torch.tensor(W_test_numpy, dtype=torch.float32, device=self.device)
+        self.X_eval_full = torch.tensor(X_np, dtype=torch.float32, device=self.device)
+        self.V_eval_full = torch.tensor(V_np, dtype=torch.float32, device=self.device)
 
         self.dataset = self.dataset_class(
-            x=x,
-            y=y,
-            t=t,
-            vmark=vmark,
-            g_values=g_train,
-            vm=vm_train,
-            W=W_train,
-            excluded_flat_indices=idx_test,
-            device=self.device,
+            x=x, y=y, t=t, vmark=vmark_data, g_values=g_train,
+            vm=vm_train, W=W_train, excluded_flat_indices=idx_test, device=self.device,
         )
-
         self.dataloader = self._make_loader(self.dataset, batch_size, num_workers)
         num_batches = len(self.dataloader)
-        print(f"Training data: {len(self.dataset)} samples, {num_batches} batches of size {batch_size}, {x.shape[0]} vertices, {t.shape[0]} time steps, {g_train.shape[0]} experiments")
+        print(f"Training data: {len(self.dataset)} samples, {num_batches} batches of size {batch_size}, "
+              f"{x.shape[0]} vertices, {t.shape[0]} time steps, {g_train.shape[0]} experiments")
         self.config["DATA"]["loader"]["num_batches"] = num_batches
 
         self.collocation_dataset = self.collocation_dataset_class(
-            x=x_inner,
-            y=y_inner,
-            t=t,
-            vmark=vmark_inner,
-            g_values=g_train, #g_collocation,
-            device=self.device,
+            x=x_inner, y=y_inner, t=t, vmark=vmark_inner, g_values=g_collocation, device=self.device,
         )
-
         self.collocation_dataloader = self._make_loader(
-            self.collocation_dataset, self.num_domain, num_workers
-        )
-
-        print(
-            f"Collocation data: {len(self.collocation_dataset)} samples, "
-            f"batch size {self.num_domain}"
-        )
+            self.collocation_dataset, self.num_domain, num_workers)
+        print(f"Collocation data: {len(self.collocation_dataset)} samples, batch size {self.num_domain}")
 
         boundary_batch_size = cfgD["loader"].get("boundary_batch_size", self.num_boundary)
-
         self.boundary_dataset = self.boundary_dataset_class(
-            x=x_boundary,
-            y=y_boundary,
-            t=t,
-            vmark=vmark_boundary,
-            g_values=g_train, #g_collocation,
-            normals=boundary_normals,
-            device=self.device,
+            x=x_boundary, y=y_boundary, t=t, vmark=vmark_boundary, g_values=g_collocation,
+            normals=boundary_normals, device=self.device,
         )
-
-        self.boundary_dataloader = self._make_loader(
-            self.boundary_dataset, boundary_batch_size, num_workers
-        )
-
-        print(f"Boundary data: {len(self.boundary_dataset)} samples, {len(self.boundary_dataloader)} batches of size {boundary_batch_size}")
-
-        total_boundary = x_boundary.shape[0] * t.shape[0] * g_train.shape[0] #g_collocation.shape[0]
-        idx_boundary = np.random.choice(total_boundary, self.num_boundary, replace=False)
-
-        X_boundary_numpy, X_normals_numpy = build_boundary_batch(
-            idx_boundary,
-            x=x_boundary,
-            y=y_boundary,
-            t=t,
-            g_values=g_train, #g_collocation,
-            vmark=vmark_boundary,
-            normals=boundary_normals,
-        )
-
-        self.X_boundary = torch.tensor(X_boundary_numpy, dtype=torch.float32, device=self.device)
-        self.X_normals = torch.tensor(X_normals_numpy, dtype=torch.float32, device=self.device)
-
-        # Initial conditions use the selected FEM snapshots.
-        vm_ic = vm_train[:, :ic_time_steps, ::ic_space_slice]
-        W_ic = W_train[:, :ic_time_steps, ::ic_space_slice]
-
-        total_ic = x_ic.shape[0] * t_ic.shape[0] * g_train.shape[0]
-        idx_ic = np.random.choice(total_ic, self.num_init, replace=False)
-
-        X_ic_numpy, V_ic_numpy, W_ic_numpy = build_dense_batch(
-            idx_ic,
-            x=x_ic,
-            y=y_ic,
-            t=t_ic,
-            g_values=g_train,
-            vmark=vmark_ic,
-            vm=vm_ic,
-            W=W_ic,
-        )
-
-        self.X_ic_train = torch.tensor(X_ic_numpy, dtype=torch.float32, device=self.device)
-        self.V_ic_train = torch.tensor(V_ic_numpy, dtype=torch.float32, device=self.device)
-        self.W_ic_train = torch.tensor(W_ic_numpy, dtype=torch.float32, device=self.device)
+        self.boundary_dataloader = self._make_loader(self.boundary_dataset, boundary_batch_size, num_workers)
+        print(f"Boundary data: {len(self.boundary_dataset)} samples, "
+              f"{len(self.boundary_dataloader)} batches of size {boundary_batch_size}")
 
         # Retain the boundary arrays for resample().
         self._boundary_base = dict(
-            x=x_boundary,
-            y=y_boundary,
-            t=t,
-            g_values=g_train, #g_collocation,
-            vmark=vmark_boundary,
-            normals=boundary_normals,
+            x=x_boundary, y=y_boundary, t=t, g_values=g_collocation,
+            vmark=vmark_boundary, normals=boundary_normals,
         )
+        self.resample()
 
-        mins_numpy, maxes_numpy = feature_minmax(x, y, t, g_train, vmark)
+        # Initial condition: the full first frame on all vertices, for every training simulation.
+        n_v = vertices.shape[0]
+        idx_ic = np.arange(len(g_train) * n_v)  # rows: (experiment, vertex) at time index 0
+        X_np, V_np, W_np = build_dense_batch(
+            idx_ic, x=vertices[:, 0], y=vertices[:, 1], t=t[:1], g_values=g_train,
+            vmark=vmark, vm=vm_all[:, :1, :], W=W_all[:, :1, :],
+        )
+        self.X_ic_all = torch.tensor(X_np, dtype=torch.float32, device=self.device)
+        self.V_ic_all = torch.tensor(V_np, dtype=torch.float32, device=self.device)
+        self.W_ic_all = torch.tensor(W_np, dtype=torch.float32, device=self.device)
+        self.ic_active_idx = torch.nonzero(self.V_ic_all[:, 0] > ACTIVE_THRESHOLD_MV).flatten()
+        print(f"Initial condition: {len(idx_ic)} points, {len(self.ic_active_idx)} depolarised")
+        self.sample_ic()
 
+        mins_numpy, maxes_numpy = feature_minmax(vertices[:, 0], vertices[:, 1], t, g_train, vmark)
         self.mins = torch.tensor(mins_numpy, dtype=torch.float32, device=self.device)
         self.maxes = torch.tensor(maxes_numpy, dtype=torch.float32, device=self.device)
+
+    def sample_ic(self):
+        """IC batch: every depolarised vertex plus num_init random points of the first frame."""
+        n = self.X_ic_all.shape[0]
+        if self.num_init is None or int(self.num_init) >= n:
+            idx = torch.arange(n, device=self.device)
+        else:
+            rand = torch.randint(n, (int(self.num_init),), device=self.device)
+            idx = torch.cat([self.ic_active_idx, rand])
+        self.X_ic_train = self.X_ic_all[idx]
+        self.V_ic_train = self.V_ic_all[idx]
+        self.W_ic_train = self.W_ic_all[idx]
+        return self.X_ic_train, self.V_ic_train, self.W_ic_train
 
     def get_minmax_tensors(self) -> Tuple[torch.Tensor, torch.Tensor]:
         assert self.mins is not None and self.maxes is not None, "Call setup_data() first."

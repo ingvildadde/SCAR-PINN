@@ -10,10 +10,11 @@ DEVICE:
 TRAINER:
   train_from_checkpoint: False
   checkpoint: "/work/adam2/SCAR-EP-PINN/experiments/run_20250901_073322/model_data_epoch_5.pth"            
-  phases: ["phase2"]                # Select ["phase1"], ["phase2"], or both phases
+  phases: ["phase2"]                # ["phase1"] data only, ["phase2"] data + IC + physics, or both
   
 MODEL:
-  in_features: 8                   # old setting; PINN uses [x, y, t, g_il]
+  in_features: 8                   # unused; inputs are [x, y, t, g_il] (+ marker if use_marker_input)
+  use_marker_input: false          # true: also feed the tissue marker to the network
   out_features: 2                  # (v,w) 
   n_layers: 9
   n_neurons: 256
@@ -25,9 +26,9 @@ MODEL:
   scaler_eps: 1.0e-12
 
   loss_weights:
-    w_pde: 1.0 #0.01
-    w_ode: 1.0 #0.01
-    w_bc:  1.0 #0.01
+    w_pde: 1.0                     # set w_pde, w_ode, w_bc to 0 for the data-only baseline
+    w_ode: 1.0
+    w_bc:  1.0
     w_ic:  1.0
     w_data: 1.0
 
@@ -38,10 +39,8 @@ MODEL:
     mu2: 0.3
     eps: 0.002
     b:   0.15
-    h:   0.1
-    beta: 1.4e-5         # 0.14*1e-4
-    Cm:   1.0e-3         # mF/cm^2
-    mS_cm: 10.0          # mS/cm
+    kappa: 9.2142857     # 12.9/1.4: S/m -> mm^2/TU (beta = 0.14/um, Cm = 1 uF/cm^2); fitted from FEM data: 9.212
+    t_norm: 12.9         # ms per time unit
     vm_rest: -80.0      # mV
     vm_norm: 100.0  # mV
 
@@ -66,8 +65,10 @@ OPTIM:
       step_size: 2000
       gamma: 0.98
     clip_grad_norm: 1.0
-    epochs: 2 #469 # Used when updates is null
-    updates: null #33333 # Exact number of Adam optimizer updates in phase 2
+    epochs: 2 # Used when updates is null
+    updates: 20000 # Exact number of optimizer updates in phase 2
+    # Physics points restricted to t <= t0 + frac*(t_end - t0), frac ramping from start_frac to 1.
+    time_curriculum: null # e.g. {start_frac: 0.1, ramp_updates: 10000}
 
   lbfgs:                       # PDE + Data (L-BFGS)
     lr: 0.1
@@ -100,6 +101,13 @@ DATA:
     s_mtomm2_TU: 9.214285714285714   # 12.9/1.4
 
   sampling:
+    train_sim_indices: [0]      # simulations used for training (null: paper split of 12 sims)
+    collocation_sims: "train"   # "train" or "all": simulations whose g_il is used for physics points
+    ic_frame: auto              # first frame used; auto = first frame showing the stimulus
+    data_vertex_stride: 362     # supervised data on every n-th vertex (72344 / 362 = 200 vertices)
+    num_test_samples: 1024      # held-out supervised rows (validation)
+    num_full_eval: 50000        # random full-field points for the logged relative L1 error
+
     # Legacy sampling settings; the HDF5 loader reads g_il from the file.
     g_il_values: [0.01, 0.015, 0.02, 0.025, 0.03, 0.035, 0.04, 0.045,
                   0.05, 0.055, 0.06, 0.065, 0.07, 0.075, 0.08, 0.085, 0.09, 0.095, 0.1]
@@ -111,7 +119,7 @@ DATA:
 
     # Thinning in time/space
     slice_t: 1
-    nx_test_slice: 362 #200 # Total available spatial points: 72400
+    nx_test_slice: 362 # legacy name of data_vertex_stride
     nt_test_slice: 1
 
     # Initial condition grid
@@ -121,7 +129,7 @@ DATA:
     collocation_data: "all"
     num_domain: 1500 # Batch size for collocation points
     num_boundary: 800 # Batch size for boundary points
-    num_init: 100 # Batch size for initial condition points
+    num_init: 1000 # Random IC points per step, in addition to all depolarised vertices
 
   loader:
     batch_size: 4096
@@ -130,6 +138,10 @@ DATA:
     pin_memory: true
     prefetch_factor: 2
     shuffle_train: true
+
+LOGGING:
+  log_every: 10    # steps between loss records
+  eval_every: 500  # steps between full-field evaluations / best-model checks
 
 EVAL:
   metrics:

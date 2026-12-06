@@ -1,117 +1,97 @@
-
 from __future__ import annotations
 
+import itertools
 import os
+import time
+
+import matplotlib.pyplot as plt
 import numpy as np
 import torch
 import torch.optim as optim
-from torch.utils.data import DataLoader
 from tqdm import tqdm
-import itertools
-from scar_data_module import ScarPINNDataModule, CustomDataset
-from fibernet import FiberNet
+
 from case_data import fibernet_training_arrays, fibernet_checkpoint_path
-import matplotlib.pyplot as plt
+from fibernet import FiberNet
 from soap import SOAP
+
+# Column layouts of the saved loss arrays (column 0 is the iteration).
+DATA_COLUMNS = ["mse_v_healthy", "mse_w_healthy", "mse_v_scar", "mse_w_scar",
+                "rel_l1_v", "rel_l1_w", "mae_v_mV", "mae_w"]
+PHYS_COLUMNS = ["pde_healthy", "ode_healthy", "pde_scar", "ode_scar", "bc", "ic_v", "ic_w"]
+FULL_COLUMNS = ["rel_l1_vm_full_field", "rel_l1_v_validation"]
+
+
+def _make_step_scheduler(optimizer, sched_cfg):
+    if not sched_cfg:
+        return None
+    name = sched_cfg.get("name")
+    if name == "StepLR":
+        return optim.lr_scheduler.StepLR(
+            optimizer, step_size=int(sched_cfg["step_size"]), gamma=float(sched_cfg["gamma"]))
+    if name == "ExponentialLR":
+        return optim.lr_scheduler.ExponentialLR(optimizer, gamma=float(sched_cfg["gamma"]))
+    return None
 
 
 class PINNTrainer:
     """
-    Orchestrates 3-phase training on a PINN model using YAML config.
+    Two-phase training of a PINN using the YAML config.
+
+    phase1: data loss only.
+    phase2: data + initial condition + physics (PDE, ODE, no-flux BC). Setting the physics
+            weights to 0 gives a purely data-driven baseline with the same budget.
     """
 
-    def __init__(self, model,dm, config: dict):
+    def __init__(self, model, dm, config: dict):
         self.model = model
         self.config = config
-
-        self.dm =dm
-
-        # Will be populated by setup_data()
+        self.dm = dm
         self.dataset = None
         self.device = None
 
-        # Optimizers & schedulers from config
         o1 = config["OPTIM"]["phase1"]
         self.optimizer_phase1 = optim.Adam(
-            self.model.parameters(),
-            lr=float(o1["lr"]),
-            weight_decay=float(o1["weight_decay"])
-        )
-        self.scheduler_data = None
-        if o1.get("scheduler", {}).get("name") == "ExponentialLR":
-            self.scheduler_data = optim.lr_scheduler.ExponentialLR(
-                self.optimizer_phase1, gamma=float(o1["scheduler"]["gamma"],step_size=int(o1["scheduler"]["step_size"]))
-            )
-        elif o1.get("scheduler", {}).get("name") == "StepLR":
-            self.scheduler_data = optim.lr_scheduler.StepLR(
-                self.optimizer_phase1,
-                step_size=int(o1["scheduler"]["step_size"]),
-                gamma=float(o1["scheduler"]["gamma"])
-            )
+            self.model.parameters(), lr=float(o1["lr"]), weight_decay=float(o1["weight_decay"]))
+        self.scheduler_data = _make_step_scheduler(self.optimizer_phase1, o1.get("scheduler"))
+        self.min_lr_phase1 = float(o1.get("min_lr", 6e-5))
 
         o2 = config["OPTIM"]["phase2"]
-        if o2['optimizer'] == "soap":
+        if o2["optimizer"] == "soap":
             self.optimizer_phase2 = SOAP(params=self.model.parameters(),
-                                         lr = 3e-3,
+                                         lr=float(o2.get("lr", 3e-3)),
                                          betas=(.95, .95),
-                                         weight_decay=.01,
+                                         weight_decay=float(o2.get("weight_decay", 0.01)),
                                          precondition_frequency=10)
-        elif o2['optimizer'] == "adam":
+        elif o2["optimizer"] == "adam":
             self.optimizer_phase2 = optim.Adam(
-                self.model.parameters(),
-                lr=float(o2["lr"]),
-                weight_decay=float(o2["weight_decay"])
-            )
+                self.model.parameters(), lr=float(o2["lr"]), weight_decay=float(o2["weight_decay"]))
         else:
             raise ValueError(f"Unsupported optimizer for phase 2: {o2['optimizer']}")
-        self.scheduler_phase2 = None
-        if o2.get("scheduler", {}).get("name") == "StepLR":
-            self.scheduler_phase2 = optim.lr_scheduler.StepLR(
-                self.optimizer_phase2,
-                step_size=int(o2["scheduler"]["step_size"]),
-                gamma=float(o2["scheduler"]["gamma"])
-            )
+        self.scheduler_phase2 = _make_step_scheduler(self.optimizer_phase2, o2.get("scheduler"))
+        self.clip_grad_norm = float(o2.get("clip_grad_norm", 0.0))
+        self.time_curriculum = o2.get("time_curriculum")
 
-        ol = config["OPTIM"]["lbfgs"]
-        self.optimizer_lbfgs = optim.LBFGS(
-            self.model.parameters(),
-            lr=float(ol["lr"]),
-            max_iter=int(ol["max_iter"]),
-            history_size=int(ol["history_size"]),
-            line_search_fn=str(ol["line_search_fn"]),
-            tolerance_grad=float(ol.get("tolerance_grad", 1e-7)),
-            tolerance_change=float(ol.get("tolerance_change", 1e-9)),
-        )
-        self.scheduler_lbfgs = None
-        if ol.get("scheduler", {}).get("name") == "ExponentialLR":
-            self.scheduler_lbfgs = optim.lr_scheduler.ExponentialLR(
-                self.optimizer_lbfgs, gamma=float(ol["scheduler"]["gamma"])
-            )
+        log_cfg = config.get("LOGGING", {})
+        self.log_every = int(log_cfg.get("log_every", 10))
+        self.eval_every = int(log_cfg.get("eval_every", 500))
 
         # bookkeeping
         self.iteration = 0
         self.losses = []
         self.losses_test = []
         self.losses_phys = []
+        self.losses_full = []
+        self.best_val = float("inf")
 
-        # resampling cadence
-        self.resample_adam_every = int(config["OPTIM"]["resampling"]["adam_every_batches"])
-        self.resample_lbfgs_every = int(config["OPTIM"]["resampling"]["lbfgs_every_batches"])
-
-        self.clip_grad_norm = float(o2.get("clip_grad_norm", 0.0))
-
-        # where to save
         self.out_dir = str(config["PROJECT"]["path_directory"])
         print(f"Outputs (models, losses) will be saved to: {self.out_dir}")
         os.makedirs(self.out_dir, exist_ok=True)
-    
 
-    
     def build_fibernet(self):
-        X,y,mins,maxs = fibernet_training_arrays(self.dm.case_data)
+        X, y, mins, maxs = fibernet_training_arrays(self.dm.case_data)
         fibernet = FiberNet(
             input_dim=2,  # x, y
-            output_dim=2, # e_fib_x, e_fib_y
+            output_dim=2,  # e_fib_x, e_fib_y
             hidden_layers=3,
             hidden_units=512,
             mins=mins,
@@ -132,82 +112,40 @@ class PINNTrainer:
         return fibernet
 
     # -------------------------------------------------------------------------
-    # Data acquisition 
+    # Data acquisition
     # -------------------------------------------------------------------------
     def setup_data(self) -> None:
-        """
-        Build all loaders/tensors and pass (mins, maxes) into the model's scaler.
-        """
-        
-        
-
         self.device = self.dm.device
         self.dataloader = self.dm.dataloader
         self.dataset = self.dm.dataset
-
         self.collocation_dataloader = self.dm.collocation_dataloader
-        self.collocation_dataset = self.dm.collocation_dataset
-        self.collocation_iter = itertools.cycle(self.collocation_dataloader)
-
         self.boundary_dataloader = self.dm.boundary_dataloader
-        self.boundary_dataset = self.dm.boundary_dataset
-        self.boundary_iter = itertools.cycle(self.boundary_dataloader)
-
-        #self.X_collocation_train = self.dm.X_collocation_train
-        self.X_boundary = self.dm.X_boundary
-        self.X_normals = self.dm.X_normals
-
-        self.X_ic_train = self.dm.X_ic_train
-        self.V_ic_train = self.dm.V_ic_train
-        self.W_ic_train = self.dm.W_ic_train
 
         self.X_test = self.dm.X_test
         self.V_test = self.dm.V_test
         self.W_test = self.dm.W_test
+        self.X_eval_full = self.dm.X_eval_full
+        self.V_eval_full = self.dm.V_eval_full
+        self.t0 = float(self.dm.t_values[0])
 
-        self.batch_size_lbfgs = int(self.config["DATA"]["loader"]["batch_size_lbfgs"])
-
-        
         self.model.to(self.device)
-        self.fibernet=self.build_fibernet()
+        self.fibernet = self.build_fibernet()
 
-
-
-    @torch.no_grad()
-    def resample(self):
-        self.dm.resample()
-        self.X_boundary = self.dm.X_boundary
-        self.X_normals = self.dm.X_normals
-        #self.X_collocation_train = self.dm.X_collocation_train
-
-    def _plot_loss_array(self, arr, labels, filename, title, logy=True, column_order=None):
+    # -------------------------------------------------------------------------
+    # Logging helpers
+    # -------------------------------------------------------------------------
+    def _plot_loss_array(self, arr, labels, filename, title, logy=True):
         if arr is None or len(arr) == 0:
             return
-
         data = np.asarray(arr, dtype=np.float64)
         if data.ndim != 2 or data.shape[1] < 2:
             return
-
-        x = data[:, 0]
-
-        if column_order is None:
-            column_order = list(range(1, min(data.shape[1], len(labels) + 1)))
-
-        fig = plt.figure(figsize=(10, 6))
-        ax = fig.add_subplot(111)
-
-        for col_idx in column_order:
-            label_idx = col_idx - 1
-            if col_idx >= data.shape[1] or label_idx >= len(labels):
-                continue
-
-            y = data[:, col_idx]
-            if logy:
-                y = np.clip(y, 1e-16, None)
-                ax.semilogy(x, y, label=labels[label_idx], linewidth=1.2)
-            else:
-                ax.plot(x, y, label=labels[label_idx], linewidth=1.2)
-
+        fig, ax = plt.subplots(figsize=(10, 6))
+        for col, label in enumerate(labels, start=1):
+            if col >= data.shape[1]:
+                break
+            y = np.clip(data[:, col], 1e-16, None) if logy else data[:, col]
+            (ax.semilogy if logy else ax.plot)(data[:, 0], y, label=label, linewidth=1.2)
         ax.set_xlabel("Iteration")
         ax.set_ylabel("Loss / metric")
         ax.set_title(title)
@@ -217,324 +155,200 @@ class PINNTrainer:
         fig.savefig(os.path.join(self.out_dir, filename), dpi=150)
         plt.close(fig)
 
+    def save_losses(self):
+        np.save(os.path.join(self.out_dir, "losses.npy"), np.asarray(self.losses))
+        np.save(os.path.join(self.out_dir, "losses_test.npy"), np.asarray(self.losses_test))
+        np.save(os.path.join(self.out_dir, "losses_phys.npy"), np.asarray(self.losses_phys))
+        np.save(os.path.join(self.out_dir, "losses_full.npy"), np.asarray(self.losses_full))
 
     def save_loss_plots(self):
-        self._plot_loss_array(
-            self.losses,
-            labels=["mse_v", "mse_w", "rel_v", "rel_w", "mae_v", "mae_w"],
-            filename="losses.png",
-            title="Training losses / metrics",
-            logy=True,
-        )
+        self._plot_loss_array(self.losses, DATA_COLUMNS, "losses.png", "Training losses / metrics")
+        self._plot_loss_array(self.losses_test, DATA_COLUMNS, "losses_test.png", "Validation losses / metrics")
+        self._plot_loss_array(self.losses_phys, PHYS_COLUMNS, "losses_phys.png", "Physics losses")
+        self._plot_loss_array(self.losses_full, FULL_COLUMNS, "losses_full.png", "Relative L1 error")
 
-        self._plot_loss_array(
-            self.losses_test,
-            labels=["mse_v_test", "mse_w_test", "rel_v", "rel_w", "mae_v", "mae_w"],
-            filename="losses_test.png",
-            title="Test losses / metrics",
-            logy=True,
-        )
+    def _log_data_metrics(self, store, X, V, W):
+        with torch.no_grad():
+            terms = self.model.data_loss(X, V, W)
+            rel_v, rel_w = self.model.eval_rel_l1(X, V, W)
+            mae_v, mae_w = self.model.eval_mae(X, V, W)
+        store.append([self.iteration] + [float(t) for t in terms] + [
+            rel_v.item(), rel_w.item(), mae_v.item(), mae_w.item()])
 
-        self._plot_loss_array(
-            self.losses_phys,
-            labels=["pde", "ode", "bc", "ic_v", "ic_w"],
-            filename="losses_phys.png",
-            title="Physics losses",
-            logy=True,
-            column_order=[3, 4, 5, 1, 2]
-        )
-    
-        
+    def evaluate(self):
+        """Full-field relative L1 of Vm (all vertices) and validation relative L1 of V.
+        Saves model_best.pth when the validation error (held-out supervised rows) improves."""
+        rel_full = self.model.eval_rel_l1_vm(self.X_eval_full, self.V_eval_full).item()
+        rel_val = self.model.eval_rel_l1(self.X_test, self.V_test, self.W_test)[0].item()
+        self.losses_full.append([self.iteration, rel_full, rel_val])
+        if rel_val < self.best_val:
+            self.best_val = rel_val
+            torch.save(self.model.state_dict(), os.path.join(self.out_dir, "model_best.pth"))
+        return rel_full, rel_val
 
+    @staticmethod
+    def _phase_length(phase_cfg, steps_per_epoch):
+        updates = phase_cfg.get("updates")
+        if updates is not None:
+            updates = int(updates)
+            if updates <= 0:
+                raise ValueError("OPTIM.<phase>.updates must be a positive integer")
+            return updates
+        return int(phase_cfg["epochs"]) * steps_per_epoch
 
+    def _time_fraction(self, step):
+        tc = self.time_curriculum
+        if not tc:
+            return 1.0
+        start = float(tc.get("start_frac", 0.1))
+        ramp = max(1, int(tc.get("ramp_updates", 10000)))
+        return start + (1.0 - start) * min(1.0, step / ramp)
+
+    def _restrict_time(self, X, frac):
+        """Map t in [t0, t_end] onto [t0, t0 + frac (t_end - t0)] (time curriculum)."""
+        if frac >= 1.0:
+            return X
+        t = self.t0 + (X[:, 2:3] - self.t0) * frac
+        return torch.cat([X[:, :2], t, X[:, 3:]], dim=1)
 
     # -------------------------------------------------------------------------
     # Training phases
     # -------------------------------------------------------------------------
     def data_phase(self):
-        phase1_config = self.config["OPTIM"]["phase1"]
-        n_epochs = int(phase1_config["epochs"])
-        target_updates = phase1_config.get("updates")
-        if target_updates is not None:
-            target_updates = int(target_updates)
-            if target_updates <= 0:
-                raise ValueError("OPTIM.phase1.updates must be a positive integer")
+        cfg = self.config["OPTIM"]["phase1"]
+        total = self._phase_length(cfg, len(self.dataloader))
+        data_iter = itertools.cycle(self.dataloader)
+        pbar = tqdm(range(total), desc="Data phase", mininterval=2.0)
+        t_start = time.time()
+        for step in pbar:
+            batch = next(data_iter)
+            X = batch["X"].to(self.device, non_blocking=True)
+            V = batch["V"].to(self.device, non_blocking=True)
+            W = batch["W"].to(self.device, non_blocking=True)
 
-        steps_per_epoch = len(self.dataloader)
-        if steps_per_epoch <= 0:
-            raise ValueError("Phase 1 requires a non-empty data loader")
-        if target_updates is not None:
-            n_epochs = (target_updates + steps_per_epoch - 1) // steps_per_epoch
-        phase_updates = 0
-        RL1_best = float("inf")
-        
-        for epoch in range(n_epochs):
-            
-            epoch_loss = 0.0
-            steps_this_epoch = steps_per_epoch
-            if target_updates is not None:
-                steps_this_epoch = min(steps_per_epoch, target_updates - phase_updates)
-            batches = itertools.islice(self.dataloader, steps_this_epoch)
-            pbar = tqdm(
-                batches,
-                total=steps_this_epoch,
-                desc=f"Data Phase Epoch {epoch+1}/{n_epochs}",
-                leave=False,
-            )
-            for batch in pbar:
-                X_data = batch["X"].to(self.device)
-                V_data = batch["V"].to(self.device)
-                W_data = batch["W"].to(self.device)
+            self.optimizer_phase1.zero_grad(set_to_none=True)
+            terms = self.model.data_loss(X, V, W)
+            loss = self.model.data_loss_total(terms)
+            loss.backward()
+            self.optimizer_phase1.step()
+            if self.scheduler_data is not None and self.scheduler_data.get_last_lr()[0] > self.min_lr_phase1:
+                self.scheduler_data.step()
 
-                self.optimizer_phase1.zero_grad()
-                mse_v, mse_w = self.model.data_loss(X_data, V_data, W_data)
-                loss = mse_v + 0.5 * mse_w
-                loss.backward()
-                self.optimizer_phase1.step()
-                #current lr from scheduler
-                lr = self.scheduler_data.get_last_lr()[0]
-                if lr>6e-5:
-                    self.scheduler_data.step()
+            if step % self.log_every == 0:
+                self.losses.append([self.iteration] + [t.item() for t in terms] + [np.nan] * 4)
+                self._log_data_metrics(self.losses_test, self.X_test, self.V_test, self.W_test)
+            if step % self.eval_every == 0 or step == total - 1:
+                rel_full, rel_val = self.evaluate()
+                pbar.set_postfix({"loss": f"{loss.item():.2e}", "val": f"{rel_val:.3e}",
+                                  "full": f"{rel_full:.3e}"})
+                self.save_losses()
+            self.iteration += 1
 
-                
-                epoch_loss += loss.item()
-                
-                with torch.no_grad():
-                    rel_v, rel_w = self.model.eval_rel_l1(self.X_test, self.V_test, self.W_test)
-                    mae_v, mae_w = self.model.eval_mae(self.X_test, self.V_test, self.W_test)
-                    mse_v_test, mse_w_test = self.model.data_loss(self.X_test, self.V_test, self.W_test)
-                    self.losses_test.append([self.iteration, mse_v_test.item(), mse_w_test.item(),
-                                            rel_v.item(), rel_w.item(), mae_v.item(), mae_w.item()])
-                if rel_v.item()<RL1_best:
-                    RL1_best=rel_v.item()
-                    #Save best model
-                    path = os.path.join(self.out_dir, f"model_data_best.pth")
-                    torch.save(self.model.state_dict(), path)
-                pbar.set_postfix({
-                    "LR": f"{lr:.2e}",
-                    "MSE_v": f"{mse_v.item():.4e}",
-                    #"MSE_V_t": f"{mse_v_test.item():.4e}",
-                    "MSE_w": f"{mse_w.item():.4e}",
-                    "Rel L1 V": f"{rel_v.item():.4e}",
-                    #"Rel L1 W": f"{rel_w.item():.4e}",
-                    "MAE V": f"{mae_v.item():.4e}",
-                    #"MAE W": f"{mae_w.item():.4e}",
-                })
-
-                self.losses.append([self.iteration, mse_v.item(), mse_w.item(),
-                                    rel_v.item(), rel_w.item(), mae_v.item(), mae_w.item()])
-                self.iteration += 1
-                phase_updates += 1
-
-                del X_data, V_data, W_data
-
-                
-            epoch_loss /= max(1, steps_this_epoch)
-
-            rel_v, rel_w = self.model.eval_rel_l1(self.X_test, self.V_test, self.W_test)
-            RL1_best = min(RL1_best, rel_v.item())
-            print(f"[Data Phase] Epoch {epoch+1}/{n_epochs} | "
-                  f"Train Loss (avg): {epoch_loss:.4e} | "
-                  f"Rel L1 V: {rel_v.item():.4e}, Rel L1 W: {rel_w.item():.4e}")
-            # checkpoint
-            path = os.path.join(self.out_dir, f"model_data_epoch_{epoch+1}.pth")
-            torch.save(self.model.state_dict(), path)
-            np.save(os.path.join(self.out_dir, "losses.npy"), self.losses)
-            np.save(os.path.join(self.out_dir, "losses_test.npy"), self.losses_test)
-        print(f"[Data Phase] Completed {phase_updates} optimizer updates.")
+        print(f"[Data Phase] {total} updates in {time.time() - t_start:.0f} s; "
+              f"full-field rel L1 Vm = {self.losses_full[-1][1]:.4e}")
+        torch.save(self.model.state_dict(), os.path.join(self.out_dir, "model_data_final.pth"))
+        self.save_losses()
 
     def adam_phase(self):
-        phase2_config = self.config["OPTIM"]["phase2"]
-        n_epochs = int(phase2_config["epochs"])
-        target_updates = phase2_config.get("updates")
-        if target_updates is not None:
-            target_updates = int(target_updates)
-            if target_updates <= 0:
-                raise ValueError("OPTIM.phase2.updates must be a positive integer")
+        cfg = self.config["OPTIM"]["phase2"]
+        steps_per_epoch = max(len(self.dataloader), len(self.collocation_dataloader),
+                              len(self.boundary_dataloader))
+        total = self._phase_length(cfg, steps_per_epoch)
+        m = self.model
+        use_physics = (m.w_pde > 0) or (m.w_ode > 0) or (m.w_bc > 0)
+        print(f"Phase 2: {total} updates, physics {'on' if use_physics else 'off (data-only baseline)'}, "
+              f"time curriculum {self.time_curriculum}")
 
-        steps_per_epoch = max(
-            len(self.dataloader),
-            len(self.collocation_dataloader),
-            len(self.boundary_dataloader),
-        )
-        if steps_per_epoch <= 0:
-            raise ValueError("Phase 2 requires non-empty data, collocation, and boundary loaders")
-        if target_updates is not None:
-            n_epochs = (target_updates + steps_per_epoch - 1) // steps_per_epoch
-        phase_updates = 0
-  
-        #Physics losses
+        data_iter = itertools.cycle(self.dataloader)
+        collocation_iter = itertools.cycle(self.collocation_dataloader)
+        boundary_iter = itertools.cycle(self.boundary_dataloader)
+        zero = torch.zeros((), device=self.device)
 
+        pbar = tqdm(range(total), desc="Phase 2", mininterval=2.0)
+        t_start = time.time()
+        for step in pbar:
+            batch = next(data_iter)
+            X = batch["X"].to(self.device, non_blocking=True)
+            V = batch["V"].to(self.device, non_blocking=True)
+            W = batch["W"].to(self.device, non_blocking=True)
+            X_ic, V_ic, W_ic = self.dm.sample_ic()
 
-        RL1_best = float("inf")
+            self.optimizer_phase2.zero_grad(set_to_none=True)
+            data_terms = m.data_loss(X, V, W)
+            ic_v, ic_w = m.ic_loss(X_ic, V_ic, W_ic)
 
-        for epoch in range(n_epochs):
+            if use_physics:
+                frac = self._time_fraction(step)
+                Xc = self._restrict_time(next(collocation_iter)["X"].to(self.device, non_blocking=True), frac)
+                bbatch = next(boundary_iter)
+                Xb = self._restrict_time(bbatch["X"].to(self.device, non_blocking=True), frac)
+                normals = bbatch["X_normals"].to(self.device, non_blocking=True)
+                pde_h, ode_h, pde_s, ode_s = m.pde2d_conductivities(Xc, self.fibernet)
+                bc = m.bc_loss(Xb, normals, self.fibernet)
+            else:
+                pde_h = ode_h = pde_s = ode_s = bc = zero
 
-            epoch_loss_v = 0.0
-            steps_this_epoch = steps_per_epoch
-            if target_updates is not None:
-                steps_this_epoch = min(steps_per_epoch, target_updates - phase_updates)
-
-            data_iter = itertools.cycle(self.dataloader)
-            collocation_iter = itertools.cycle(self.collocation_dataloader)
-            boundary_iter = itertools.cycle(self.boundary_dataloader)
-
-            pbar = tqdm(
-                range(steps_this_epoch),
-                total=steps_this_epoch,
-                desc=f"Adam Phase Epoch {epoch+1}/{n_epochs}",
-                leave=False,
-            )
-
-            
-            for b_idx, _ in enumerate(pbar, start=1):
-                batch = next(data_iter)
-                collocation_batch = next(collocation_iter)
-                boundary_batch = next(boundary_iter)
-
-                non_blocking = (self.device.type == "cuda")
-
-                X_data = batch["X"].to(self.device, non_blocking=non_blocking)
-                V_data = batch["V"].to(self.device, non_blocking=non_blocking)
-                W_data = batch["W"].to(self.device, non_blocking=non_blocking)
-
-                X_collocation = collocation_batch["X"].to(self.device, non_blocking=non_blocking)
-
-                Xb = boundary_batch["X"].to(self.device, non_blocking=non_blocking)
-                normals = boundary_batch["X_normals"].to(self.device, non_blocking=non_blocking)
-
-
-                self.optimizer_phase2.zero_grad()
-                pde_h_loss, ode_h_loss, pde_s_loss, ode_s_loss = self.model.pde2d_conductivities(X_collocation,self.fibernet)
-
-                bc_loss = self.model.bc_loss(Xb, normals,self.fibernet)
-                ic_v, ic_w = self.model.ic_loss(self.X_ic_train, self.V_ic_train, self.W_ic_train)
-                mse_v_h, mse_w_h, mse_v_s, mse_w_s = self.model.data_loss(X_data, V_data, W_data)
-                epoch_loss_v += (mse_v_h.item() + mse_v_s.item())
-
-                
-                total = (self.model.w_pde * (pde_h_loss + pde_s_loss) +
-                         self.model.w_ode * (ode_h_loss + ode_s_loss) +
-                         self.model.w_bc * bc_loss +
-                         self.model.w_ic * (ic_v + ic_w) +
-                         self.model.w_data * (mse_v_h + mse_w_h + mse_v_s + mse_w_s))
-
-                total.backward()
-                if self.clip_grad_norm > 0:
-                    torch.nn.utils.clip_grad_norm_(self.model.parameters(), self.clip_grad_norm)
-                self.optimizer_phase2.step()
-                # if self.optimizer_phase2.__class__.__name__ == "ADAM": # Only update learning rate for Adam optimizer, not SOAP
+            total_loss = (m.w_pde * (pde_h + pde_s) +
+                          m.w_ode * (ode_h + ode_s) +
+                          m.w_bc * bc +
+                          m.w_ic * (ic_v + ic_w) +
+                          m.data_loss_total(data_terms))
+            total_loss.backward()
+            if self.clip_grad_norm > 0:
+                torch.nn.utils.clip_grad_norm_(m.parameters(), self.clip_grad_norm)
+            self.optimizer_phase2.step()
+            if self.scheduler_phase2 is not None:
                 self.scheduler_phase2.step()
-                lr = self.scheduler_phase2.get_last_lr()[0]
 
-                with torch.no_grad():
-                    rel_v, rel_w = self.model.eval_rel_l1(self.X_test, self.V_test, self.W_test)
-                    mae_v, mae_w = self.model.eval_mae(self.X_test, self.V_test, self.W_test)
-                    mse_v_test_h, mse_w_test_h, mse_v_test_s, mse_w_test_s = self.model.data_loss(self.X_test, self.V_test, self.W_test)
-                self.losses_test.append([self.iteration, mse_v_test_h.item(), mse_w_test_h.item(), mse_v_test_s.item(), mse_w_test_s.item(),
-                                             rel_v.item(), rel_w.item(), mae_v.item(), mae_w.item()])
-                self.losses_phys.append([self.iteration, pde_h_loss.item(), ode_h_loss.item(), pde_s_loss.item(), ode_s_loss.item(), bc_loss.item(),
-                                        ic_v.item(), ic_w.item()])
+            if step % self.log_every == 0:
+                self.losses.append([self.iteration] + [t.item() for t in data_terms] + [np.nan] * 4)
+                self.losses_phys.append([self.iteration] + [t.item() for t in
+                                        (pde_h, ode_h, pde_s, ode_s, bc, ic_v, ic_w)])
+                self._log_data_metrics(self.losses_test, self.X_test, self.V_test, self.W_test)
+            if step % self.eval_every == 0 or step == total - 1:
+                rel_full, rel_val = self.evaluate()
+                lr = self.optimizer_phase2.param_groups[0]["lr"]
                 pbar.set_postfix({
-                    "LR": f"{lr:.2e}",
-                    "PDE_Healthy": f"{pde_h_loss.item():.2e}",
-                    "ODE_Healthy": f"{ode_h_loss.item():.2e}",
-                    "PDE_Scar": f"{pde_s_loss.item():.2e}",
-                    "ODE_Scar": f"{ode_s_loss.item():.2e}",
-                    "BC": f"{bc_loss.item():.2e}",
-                    "MSE_v_Healthy": f"{mse_v_h.item():.2e}",
-                    "MSE_w_Healthy": f"{mse_w_h.item():.2e}",
-                    "MSE_v_Scar": f"{mse_v_s.item():.2e}",
-                    "MSE_w_Scar": f"{mse_w_s.item():.2e}",
-                    "MSE_v_test_Healthy": f"{mse_v_test_h.item():.4e}",
-                    "MSE_v_test_Scar": f"{mse_w_test_s.item():.4e}",
-                    # "MSE_w": f"{mse_w.item():.2e}",
-                    "Rel L1 V": f"{rel_v.item():.2e}",
-                    "Rel L1 W": f"{rel_w.item():.2e}",
-                    "MAE V": f"{mae_v.item():.2e}",
-                    "MAE W": f"{mae_w.item():.2e}",
+                    "lr": f"{lr:.1e}",
+                    "data": f"{sum(data_terms).item():.2e}",
+                    "pde": f"{(pde_h + pde_s).item():.2e}",
+                    "ode": f"{(ode_h + ode_s).item():.2e}",
+                    "bc": f"{bc.item():.2e}",
+                    "ic": f"{(ic_v + ic_w).item():.2e}",
+                    "val": f"{rel_val:.3e}",
+                    "full": f"{rel_full:.3e}",
                 })
+                self.save_losses()
+            self.iteration += 1
 
-
-                self.losses.append([self.iteration, mse_v_h.item(), mse_w_h.item(), mse_v_s.item(), mse_w_s.item(),
-                                    rel_v.item(), rel_w.item(), mae_v.item(), mae_w.item()])
-
-                self.iteration += 1
-                phase_updates += 1
-
-                del X_data, V_data, W_data, X_collocation
-                
-
-                
-            if rel_v.item()<RL1_best:
-                RL1_best=rel_v.item()
-                #Save best model
-                path = os.path.join(self.out_dir, f"model_best.pth")
-                torch.save(self.model.state_dict(), path)
-
-            rel_v, rel_w = self.model.eval_rel_l1(self.X_test, self.V_test, self.W_test)
-            mae_v, mae_w = self.model.eval_mae(self.X_test, self.V_test, self.W_test)
-            print(f"[Adam Phase] Epoch {epoch+1}/{n_epochs} | "
-                  f"Epoch loss avg V: {epoch_loss_v / max(1, len(self.dataloader)):.4e}, "
-                  f"Rel L1 V: {rel_v.item():.4e}, Rel L1 W: {rel_w.item():.4e}, "
-                  f"MAE V: {mae_v.item():.4e}, MAE W: {mae_w.item():.4e}")
-            # checkpoint
-            path = os.path.join(self.out_dir, f"model_Adam_epoch_{epoch+1}.pth")
-            torch.save(self.model.state_dict(), path)
-            np.save(os.path.join(self.out_dir, "losses.npy"), self.losses)
-            np.save(os.path.join(self.out_dir, "losses_test.npy"), self.losses_test)
-            np.save(os.path.join(self.out_dir, "losses_phys.npy"), self.losses_phys)
-        print(f"[Adam Phase] Completed {phase_updates} optimizer updates.")
-        #run.finish()
-        
-
-
-
+        elapsed = time.time() - t_start
+        print(f"[Phase 2] {total} updates in {elapsed:.0f} s ({total / max(elapsed, 1e-9):.1f} it/s); "
+              f"full-field rel L1 Vm = {self.losses_full[-1][1]:.4e}, best validation = {self.best_val:.4e}")
+        torch.save(m.state_dict(), os.path.join(self.out_dir, "model_final.pth"))
+        self.save_losses()
 
     def train(self) -> None:
         self.setup_data()
         phases = self.config["TRAINER"].get("phases", ["phase1", "phase2"])
-
         if "phase1" in phases:
             print("\n=== [Phase 1: Data Pretraining] ===")
             self.data_phase()
-
         if "phase2" in phases:
-            print("\n=== [Phase 2: PDE + Data Training (Adam)] ===")
+            print("\n=== [Phase 2: Data + Physics Training] ===")
             self.adam_phase()
+        self.save_loss_plots()
 
-
-    
-    def train_from_checkpoint(self, checkpoint_path: str,phases: list) -> None:
-        """
-        Load model weights from checkpoint and continue training from there.
-        """
-
+    def train_from_checkpoint(self, checkpoint_path: str, phases: list) -> None:
+        """Load model weights from a checkpoint and continue training."""
         if not os.path.isfile(checkpoint_path):
             raise FileNotFoundError(f"Checkpoint not found: {checkpoint_path}")
-        self.model.load_state_dict(torch.load(checkpoint_path, map_location=self.device))
+        self.model.load_state_dict(torch.load(checkpoint_path, map_location=self.model.device))
         print(f"Loaded model weights from {checkpoint_path}")
-        # Get losses.npy,losses_phys.npy and losses_test.npy from checkpoint directory
-        checkpoint_dir = os.path.dirname(checkpoint_path)
-        if os.path.isfile(os.path.join(checkpoint_dir, "losses.npy")):
-            print("Loading previous losses from", os.path.join(checkpoint_dir, "losses.npy"))
-            self.losses = np.load(os.path.join(checkpoint_dir, "losses.npy")).tolist()
-        if os.path.isfile(os.path.join(checkpoint_dir, "losses_test.npy")):
-            print("Loading previous test losses from", os.path.join(checkpoint_dir, "losses_test.npy"))
-            self.losses_test = np.load(os.path.join(checkpoint_dir, "losses_test.npy")).tolist()
-        if os.path.isfile(os.path.join(checkpoint_dir, "losses_phys.npy")):
-            print("Loading previous physics losses from", os.path.join(checkpoint_dir, "losses_phys.npy"))
-            self.losses_phys = np.load(os.path.join(checkpoint_dir, "losses_phys.npy")).tolist()
         self.setup_data()
         if "phase1" in phases:
             print("\n=== [Continuing Phase 1: Data Pretraining] ===")
             self.data_phase()
         if "phase2" in phases:
-            print("\n=== [Continuing Phase 2: PDE + Data Training (Adam)] ===")
+            print("\n=== [Continuing Phase 2: Data + Physics Training] ===")
             self.adam_phase()
-
-
-    def sigmoid(x,a, b,iterations_start):
-        iterations_per_epoch = 49075
-        
-        return 1 / (1 + np.exp( -(a*(x-iterations_start)/iterations_per_epoch + b)))
+        self.save_loss_plots()

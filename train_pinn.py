@@ -5,7 +5,7 @@ from datetime import datetime
 import json
 from pathlib import Path
 
-from utils import load_config, save_config_yaml
+from utils import load_config, save_config_yaml, set_seed
 from pinn import PINN2D
 from trainer import PINNTrainer
 from scar_data_module import ScarPINNDataModule
@@ -20,6 +20,7 @@ def case_config(config, case):
 
 def run_case(config, *, check_loader_only=False):
     case = config["DATA"]["case"]
+    set_seed(config)
     dm = ScarPINNDataModule(config, case=case)
     dm.setup_data()
     if check_loader_only:
@@ -30,6 +31,8 @@ def run_case(config, *, check_loader_only=False):
                        training_samples=len(dm.dataset),
                        batch_shapes={key: list(value.shape) for key, value in batch.items()},
                        feature_order=["x_mm", "y_mm", "time_ms/t_norm", "g_il", "marker"],
+                       ic_frame=dm.ic_frame, ic_points=int(dm.X_ic_all.shape[0]),
+                       ic_depolarised=int(dm.ic_active_idx.numel()),
                        optimizer_updates=0)
         print(json.dumps(summary, sort_keys=True))
         return summary
@@ -61,8 +64,13 @@ def main(argv=None):
     parser.add_argument("--fibernet-checkpoint-template", help="FiberNet path containing {case}")
     parser.add_argument("--check-loader-only", action="store_true",
                         help="load each case and print batch shapes; no model or training")
+    parser.add_argument("--time-curriculum", type=int, metavar="RAMP_UPDATES",
+                        help="enable the time curriculum with this ramp length")
     args = parser.parse_args(argv)
     config = load_config(args.config)
+    if args.time_curriculum is not None:
+        config["OPTIM"]["phase2"]["time_curriculum"] = {"start_frac": 0.1,
+                                                        "ramp_updates": args.time_curriculum}
     if args.fibernet_checkpoint_template is not None:
         config.setdefault("DATA", {})["fibernet_checkpoint"] = args.fibernet_checkpoint_template
     cases = resolve_cases(config, case=args.case, cases=args.cases)
