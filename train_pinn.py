@@ -39,7 +39,8 @@ def run_case(config, *, check_loader_only=False):
 
     output_root = Path(config["PROJECT"].get("output_root", "experiments"))
     stamp = datetime.now().strftime("%Y%m%d_%H%M%S_%f")
-    experiment_dir = output_root / case / ("run_fibernet_" + stamp)
+    tag = config["PROJECT"].get("tag")
+    experiment_dir = output_root / case / (f"run_{tag}_" + stamp if tag else "run_fibernet_" + stamp)
     experiment_dir.mkdir(parents=True, exist_ok=False)
     config["PROJECT"]["path_directory"] = str(experiment_dir)
     save_config_yaml(config, experiment_dir)
@@ -64,10 +65,31 @@ def main(argv=None):
     parser.add_argument("--fibernet-checkpoint-template", help="FiberNet path containing {case}")
     parser.add_argument("--check-loader-only", action="store_true",
                         help="load each case and print batch shapes; no model or training")
+    parser.add_argument("--tag", help="name used in the run directory")
+    parser.add_argument("--seed", type=int, help="override PROJECT.seed")
+    parser.add_argument("--data-stride", type=int,
+                        help="override DATA.sampling.data_vertex_stride (supervised data on every n-th vertex)")
+    parser.add_argument("--output-root", help="override PROJECT.output_root")
+    parser.add_argument("--updates", type=int, help="override OPTIM.phase2.updates")
+    parser.add_argument("--no-physics", action="store_true",
+                        help="data-only baseline: set w_pde, w_ode and w_bc to 0")
     parser.add_argument("--time-curriculum", type=int, metavar="RAMP_UPDATES",
                         help="enable the time curriculum with this ramp length")
     args = parser.parse_args(argv)
     config = load_config(args.config)
+    if args.tag:
+        config["PROJECT"]["tag"] = args.tag
+    if args.seed is not None:
+        config["PROJECT"]["seed"] = args.seed
+    if args.data_stride is not None:
+        config["DATA"]["sampling"]["data_vertex_stride"] = args.data_stride
+    if args.output_root:
+        config["PROJECT"]["output_root"] = args.output_root
+    if args.updates is not None:
+        config["OPTIM"]["phase2"]["updates"] = args.updates
+    if args.no_physics:
+        for key in ("w_pde", "w_ode", "w_bc"):
+            config["MODEL"]["loss_weights"][key] = 0.0
     if args.time_curriculum is not None:
         config["OPTIM"]["phase2"]["time_curriculum"] = {"start_frac": 0.1,
                                                         "ramp_updates": args.time_curriculum}
